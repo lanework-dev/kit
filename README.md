@@ -16,6 +16,7 @@ back.
 Homebrew (macOS, Linux):
 
 ```sh
+brew trust lanework-dev/tap   # once; Homebrew 7 loads only trusted non-official taps
 brew install lanework-dev/tap/lanework-kit
 ```
 
