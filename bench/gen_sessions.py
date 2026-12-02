@@ -3,7 +3,7 @@
 
     python3 -I bench/gen_sessions.py OUT_HOME CORPUS_DIR [--mb N]
 
-OUT_HOME becomes a fake $HOME holding, in the formats `lwk sessions` reads
+OUT_HOME becomes a fake $HOME holding, in the formats `lwk chats grep` reads
 (src/engine/sessions/):
 
   .claude/projects/<folder>/<uuid>.jsonl        Claude Code

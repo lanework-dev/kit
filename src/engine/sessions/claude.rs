@@ -1,4 +1,7 @@
-//! Claude Code's transcripts: `<claude dir>/projects/<folder>/<id>.jsonl`.
+//! Claude Code's transcripts: `<claude dir>/projects/<folder>/<id>.jsonl`,
+//! and those Lanework archived (`agent-archive.ts`, FE-72) in
+//! `<claude dir>/archived_sessions/<folder>/<id>.jsonl`, where
+//! `claude --resume` never looks.
 //!
 //! A sub-agent's own transcript (`<id>/subagents/`) is not searched: what it
 //! was asked and what it answered are in its parent's transcript already.
@@ -36,10 +39,42 @@ pub fn is_exact(name: &str, scope: &Scope) -> bool {
     scope.claude_dirs().iter().any(|dir| dir == name)
 }
 
-/// Claude's transcripts of the project folders `scope` can reach.
+/// Claude's live transcripts of the project folders `scope` can reach.
 pub fn candidates(home: &Path, scope: &Scope) -> Vec<Candidate> {
-    let root = dir(home).join("projects");
-    let Ok(entries) = std::fs::read_dir(&root) else {
+    candidates_in(&dir(home).join("projects"), scope, false)
+}
+
+/// The transcripts Lanework archived, of the folders `scope` can reach.
+pub fn archived(home: &Path, scope: &Scope) -> Vec<Candidate> {
+    candidates_in(&dir(home).join("archived_sessions"), scope, true)
+}
+
+/// The transcripts of chat `id`, live and archived, in the folders `scope`
+/// can reach: only `<folder>/<id>.jsonl` is looked for.
+pub fn named(home: &Path, scope: &Scope, id: &str) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for (root, archived) in [("projects", false), ("archived_sessions", true)] {
+        let root = dir(home).join(root);
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !in_scope(&name, scope) {
+                continue;
+            }
+            let path = root.join(&name).join(format!("{id}.jsonl"));
+            out.extend(candidate(Kind::Claude, path, None).map(|mut found| {
+                found.archived = archived;
+                found
+            }));
+        }
+    }
+    out
+}
+
+fn candidates_in(root: &Path, scope: &Scope, archived: bool) -> Vec<Candidate> {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -57,7 +92,10 @@ pub fn candidates(home: &Path, scope: &Scope) -> Vec<Candidate> {
                 continue;
             };
             if is_uuid(id) {
-                out.extend(candidate(Kind::Claude, file.path(), None));
+                out.extend(candidate(Kind::Claude, file.path(), None).map(|mut found| {
+                    found.archived = archived;
+                    found
+                }));
             }
         }
     }
@@ -92,6 +130,11 @@ pub fn described(file: &Candidate) -> Option<Described> {
         .iter()
         .find_map(|line| line.get("cwd").and_then(Value::as_str))
         .map(str::to_owned);
+    let created = head
+        .iter()
+        .find_map(|line| line.get("timestamp").and_then(Value::as_str))
+        .map(str::to_owned);
+    let first_prompt = head.iter().filter_map(turn_text).find(|t| !t.is_empty());
     let mut title = match named {
         Some(named) => Some(tidy(named)),
         None => head.iter().filter_map(prompt).find(|t| !t.is_empty()),
@@ -111,31 +154,49 @@ pub fn described(file: &Candidate) -> Option<Described> {
         session_id: file.path.file_stem()?.to_string_lossy().into_owned(),
         title: title.unwrap_or_else(|| "Untitled conversation".to_owned()),
         cwd,
+        created,
+        first_prompt,
+        spawned: false,
     })
 }
 
-/// Whether a line is a person's own turn: a user line that is no meta line
-/// and no sub-agent's.
+/// Whether a line is a person's own turn: a user line that is no meta line,
+/// no sub-agent's and no summary Claude wrote when it compacted the chat.
 fn own_user_line(line: &Line) -> bool {
     line.get("type").and_then(Value::as_str) == Some("user")
         && !line.get("isMeta").is_some_and(js::truthy)
         && !line.get("isSidechain").is_some_and(js::truthy)
+        && !line.get("isCompactSummary").is_some_and(js::truthy)
 }
 
-/// The prompt a Claude line holds, if it is one somebody typed.
+/// Whether a line is a turn the person took: a prompt sent
+/// ([`super::prompt::turn`]), or images pasted with nothing typed.
+pub fn is_turn(line: &Line) -> bool {
+    turn_text(line).is_some()
+}
+
+/// What a turn said, as a line: its prompt, or what images it held.
+pub fn turn_text(line: &Line) -> Option<String> {
+    text_with(line, super::prompt::turn).or_else(|| image_prompt(line))
+}
+
+/// The prompt a Claude line holds, if it is one somebody typed: the
+/// rail's title rule.
 fn prompt(line: &Line) -> Option<String> {
+    text_with(line, super::prompt::typed)
+}
+
+/// A person's own line's first text, read by `rule`.
+fn text_with(line: &Line, rule: fn(&str) -> Option<String>) -> Option<String> {
     if !own_user_line(line) {
         return None;
     }
     match line.get("message")?.as_object()?.get("content")? {
-        Value::String(text) => super::prompt::typed(text),
+        Value::String(text) => rule(text),
         Value::Array(parts) => {
             for part in parts {
                 if part.get("type").and_then(Value::as_str) == Some("text") {
-                    return part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .and_then(super::prompt::typed);
+                    return part.get("text").and_then(Value::as_str).and_then(rule);
                 }
             }
             None

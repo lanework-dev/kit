@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
+  "version": "2.0.0",
   "source": "packages/protocol/src/tools/kit.ts (KIT_TOOLS, KIT_TOOL_LIMITS, STRUCTURAL_LANGS)",
   "structuralLangs": [
     "ts",
@@ -22,6 +22,7 @@
     "aborted",
     "cancelled",
     "busy",
+    "disabled",
     "internal"
   ],
   "limits": {
@@ -41,9 +42,25 @@
       "default": 1000,
       "max": 50000
     },
-    "search_sessions": {
+    "search_chats": {
       "default": 20,
       "max": 50
+    },
+    "list_chats": {
+      "default": 50,
+      "max": 200
+    },
+    "read_chat": {
+      "default": 100,
+      "max": 200
+    },
+    "archive_chats": {
+      "default": 50,
+      "max": 100
+    },
+    "restore_chats": {
+      "default": 50,
+      "max": 100
     }
   },
   "maxLines": {
@@ -251,8 +268,8 @@
       }
     },
     {
-      "name": "search_sessions",
-      "description": "Search this machine's Claude Code, Codex and OpenCode conversations for a phrase in what was said (prompts, answers, tool calls and output), newest first. Returns each session's harness, id, title, last write and up to 3 matching snippets.",
+      "name": "search_chats",
+      "description": "Search this project's past Claude Code, Codex and OpenCode chats for a phrase in what was said (prompts, answers, tool calls and output), newest first. Active chats only. Returns each chat's agent, id, title, last write and up to 3 matching snippets.",
       "readOnly": true,
       "inputSchema": {
         "type": "object",
@@ -263,13 +280,13 @@
           },
           "limit": {
             "type": "integer",
-            "description": "Sessions returned; default 20",
+            "description": "Chats returned; default 20",
             "minimum": 1,
             "maximum": 50
           },
           "path": {
             "type": "string",
-            "description": "Only sessions run in this folder (an absolute path, e.g. the repo's root); every folder's when omitted. Not a file"
+            "description": "Only chats run in this folder or inside it (an absolute path, e.g. the repo's root); the working folder's when omitted. Never wider than the project's folders. Not a file"
           },
           "folder": {
             "type": "string",
@@ -284,6 +301,271 @@
       "limits": {
         "default": 20,
         "max": 50
+      },
+      "answer": {
+        "chats": {
+          "type": "array",
+          "description": "Each `{agent, id, title, updatedAt, file, lines: [{line, text, ranges}]}`; `file` is relative to the agent's own folder"
+        }
+      }
+    },
+    {
+      "name": "list_chats",
+      "description": "List this project's Claude Code, Codex and OpenCode chats, newest first, by agent, by when they were last written, by a text in their title or first prompt, and active or archived. Returns each chat's agent, id, title, created and updated time, turn count (prompts typed) and folder. Reads only.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "opencode"
+            ],
+            "description": "Only this agent's chats"
+          },
+          "since": {
+            "type": "string",
+            "description": "Only chats last written at or after this time: a date (`2026-11-18`, UTC), an ISO 8601 time (`2026-11-18T09:30:00Z`), or how long ago (`30m`, `12h`, `7d`, `2w`)"
+          },
+          "until": {
+            "type": "string",
+            "description": "Only chats last written at or before this time, as `since`; a date alone means the end of that day (UTC)"
+          },
+          "match": {
+            "type": "string",
+            "description": "A literal, case ignored, found in the chat's title or its first prompt"
+          },
+          "archived": {
+            "type": "boolean",
+            "description": "Archived chats instead of active ones; default false"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Chats returned; default 50",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "path": {
+            "type": "string",
+            "description": "Only chats run in this folder or inside it (an absolute path, e.g. the repo's root); the working folder's when omitted. Never wider than the project's folders. Not a file"
+          },
+          "folder": {
+            "type": "string",
+            "description": "The older name of `path`, still taken; pass one of the two (both, if different, is invalid)"
+          }
+        },
+        "additionalProperties": false
+      },
+      "limits": {
+        "default": 50,
+        "max": 200
+      },
+      "answer": {
+        "chats": {
+          "type": "array",
+          "description": "Each `{agent, id, title, createdAt, updatedAt, turns, archived, cwd, file}`; `createdAt` and `turns` are null when not known"
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "More chats matched than `limit`"
+        }
+      }
+    },
+    {
+      "name": "read_chat",
+      "description": "Sum up one of this project's chats by its id (from list_chats or search_chats): its turns (the prompts typed), its tool calls in order with the turn each answered, how long each took and whether it failed, and the tokens it used. Never a tool's output. Reads only.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The chat's id: a UUID (Claude Code, Codex) or `ses_…` (OpenCode)"
+          },
+          "agent": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "opencode"
+            ],
+            "description": "The chat's agent, needed only when two agents have a chat with this id"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Tool calls listed, the first ones in order; default 100. Counts and tokens always cover the whole chat",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "path": {
+            "type": "string",
+            "description": "Only chats run in this folder or inside it (an absolute path, e.g. the repo's root); the working folder's when omitted. Never wider than the project's folders. Not a file"
+          },
+          "folder": {
+            "type": "string",
+            "description": "The older name of `path`, still taken; pass one of the two (both, if different, is invalid)"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "limits": {
+        "default": 100,
+        "max": 200
+      },
+      "answer": {
+        "summary": {
+          "type": "object",
+          "description": "`{agent, id, title, cwd, model, createdAt, updatedAt, archived, file, turnCount, turns: [{at, prompt, toolCalls}] (100 at most), toolCallCount, toolCalls: [{turn, name, input, at, durationMs, error}], tokens: {input, output, cacheRead, cacheWrite, reasoning} | null, truncated}`"
+        }
+      }
+    },
+    {
+      "name": "archive_chats",
+      "description": "Archive this project's active Claude Code and Codex chats, by ids or by the list_chats filters, through the Lanework app so its chat list follows. Called without `confirm` it is a dry run: it changes nothing and answers the chats it would archive, the ones skipped and why, and a `confirm` token. Show the list to the user; call again with `confirm` set to that token to archive exactly those. Needs the Lanework app running with Chat management on (Settings → Harness → Lanework); otherwise it refuses and says so. OpenCode chats are skipped. Nothing is deleted; restore_chats undoes it.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "description": "The chats to archive, by id (from list_chats); the filters, when given too, narrow them"
+          },
+          "agent": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "opencode"
+            ],
+            "description": "Only this agent's chats"
+          },
+          "since": {
+            "type": "string",
+            "description": "Only chats last written at or after this time: a date (`2026-11-18`, UTC), an ISO 8601 time (`2026-11-18T09:30:00Z`), or how long ago (`30m`, `12h`, `7d`, `2w`)"
+          },
+          "until": {
+            "type": "string",
+            "description": "Only chats last written at or before this time, as `since`; a date alone means the end of that day (UTC)"
+          },
+          "match": {
+            "type": "string",
+            "description": "A literal, case ignored, found in the chat's title or its first prompt"
+          },
+          "confirm": {
+            "type": "string",
+            "description": "The token the dry run answered: acts on exactly the chats it listed. Omit it for the dry run"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "The most chats one call may archive; default 50. More matching is refused, not cut",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "path": {
+            "type": "string",
+            "description": "Only chats run in this folder or inside it (an absolute path, e.g. the repo's root); the working folder's when omitted. Never wider than the project's folders. Not a file"
+          },
+          "folder": {
+            "type": "string",
+            "description": "The older name of `path`, still taken; pass one of the two (both, if different, is invalid)"
+          }
+        },
+        "additionalProperties": false
+      },
+      "limits": {
+        "default": 50,
+        "max": 100
+      },
+      "answer": {
+        "dryRun": {
+          "type": "object",
+          "description": "`{action, dryRun: true, chats: [as list_chats], skipped: [{agent?, id, reason}], confirm: string | null, expiresAt: string | null}`; `confirm` is null when there is nothing to act on, and good for 15 minutes"
+        },
+        "done": {
+          "type": "object",
+          "description": "`{action, dryRun: false, done: [{agent, id}], failed: [{agent, id, message}], skipped}`"
+        }
+      }
+    },
+    {
+      "name": "restore_chats",
+      "description": "Restore this project's archived Claude Code and Codex chats, by ids or by the list_chats filters, through the Lanework app so its chat list follows. Called without `confirm` it is a dry run: it changes nothing and answers the chats it would restore, the ones skipped and why, and a `confirm` token. Show the list to the user; call again with `confirm` set to that token to restore exactly those. Needs the Lanework app running with Chat management on (Settings → Harness → Lanework); otherwise it refuses and says so. OpenCode chats are skipped. Nothing is deleted; archive_chats undoes it.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "description": "The chats to restore, by id (from list_chats); the filters, when given too, narrow them"
+          },
+          "agent": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "opencode"
+            ],
+            "description": "Only this agent's chats"
+          },
+          "since": {
+            "type": "string",
+            "description": "Only chats last written at or after this time: a date (`2026-11-18`, UTC), an ISO 8601 time (`2026-11-18T09:30:00Z`), or how long ago (`30m`, `12h`, `7d`, `2w`)"
+          },
+          "until": {
+            "type": "string",
+            "description": "Only chats last written at or before this time, as `since`; a date alone means the end of that day (UTC)"
+          },
+          "match": {
+            "type": "string",
+            "description": "A literal, case ignored, found in the chat's title or its first prompt"
+          },
+          "confirm": {
+            "type": "string",
+            "description": "The token the dry run answered: acts on exactly the chats it listed. Omit it for the dry run"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "The most chats one call may restore; default 50. More matching is refused, not cut",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "path": {
+            "type": "string",
+            "description": "Only chats run in this folder or inside it (an absolute path, e.g. the repo's root); the working folder's when omitted. Never wider than the project's folders. Not a file"
+          },
+          "folder": {
+            "type": "string",
+            "description": "The older name of `path`, still taken; pass one of the two (both, if different, is invalid)"
+          }
+        },
+        "additionalProperties": false
+      },
+      "limits": {
+        "default": 50,
+        "max": 100
+      },
+      "answer": {
+        "dryRun": {
+          "type": "object",
+          "description": "`{action, dryRun: true, chats: [as list_chats], skipped: [{agent?, id, reason}], confirm: string | null, expiresAt: string | null}`; `confirm` is null when there is nothing to act on, and good for 15 minutes"
+        },
+        "done": {
+          "type": "object",
+          "description": "`{action, dryRun: false, done: [{agent, id}], failed: [{agent, id, message}], skipped}`"
+        }
       }
     }
   ]

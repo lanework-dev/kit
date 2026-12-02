@@ -1,4 +1,4 @@
-//! `lwk find|grep|sg|ls|sessions`: the flags, the call to the app's kit
+//! `lwk find|grep|sg|ls`: the flags, the call to the app's kit
 //! socket or, with no app to answer, to the in-process engine (`engine/`),
 //! and the output. Both answers have the same shape and print the same
 //! bytes.
@@ -7,11 +7,11 @@
 //!   kit checks them, so a bad value fails with the kit's own words.
 //! - `--json` prints the tool's answer as the MCP server does. Otherwise one
 //!   line per hit: `path:line: text` for grep and sg, a path for find and
-//!   ls, a heading and its snippets per session.
+//!   ls. (`lwk chats` is `chats.rs`, and asks through [`answer`].)
 //! - Paths are relative to the folder searched, and prefixed with FOLDER as
 //!   it was typed when there is one, as grep and rg print them. A file as
 //!   PATH (grep, sg) is printed exactly as it was typed.
-//! - `--limit` counts files (paths, sessions); `--max-lines` caps grep's
+//! - `--limit` counts files (paths); `--max-lines` caps grep's
 //!   and sg's lines over all files. A cut answer names the one that cut it.
 //! - Exit code: 0 found, 1 nothing found (ls: 0 always), 2 an error. A cut
 //!   answer says so on stderr.
@@ -37,8 +37,7 @@ fn tool(command: &str) -> &'static str {
         "find" => "find_files",
         "grep" => "search_text",
         "sg" => "search_structural",
-        "ls" => "list_files",
-        _ => "search_sessions",
+        _ => "list_files",
     }
 }
 
@@ -84,7 +83,7 @@ impl Parsed {
 
 /// `--limit`'s value as `Number()` reads it; a bad number goes to the kit
 /// as it was typed, to be refused in the kit's words.
-fn limit_value(text: &str) -> Value {
+pub fn limit_value(text: &str) -> Value {
     match jsonjs::number(text) {
         Some(x) if x.is_finite() => {
             if x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
@@ -307,7 +306,7 @@ fn print(tool: &str, raw: &RawValue, note: Option<&str>, parsed: &Parsed) -> Opt
             }
             Some(if matches.is_empty() { 1 } else { 0 })
         }
-        "list_files" => {
+        _ => {
             let files = result.get("files")?.as_array()?;
             if json {
                 out(&format!("{}\n", raw.get()));
@@ -321,45 +320,15 @@ fn print(tool: &str, raw: &RawValue, note: Option<&str>, parsed: &Parsed) -> Opt
             }
             Some(0)
         }
-        _ => {
-            let sessions = result.as_array()?;
-            if json {
-                out(&format!("{{\"sessions\":{}}}\n", raw.get()));
-            } else {
-                let mut blocks: Vec<String> = Vec::new();
-                for session in sessions {
-                    let mut block = [
-                        session.get("harness"),
-                        session.get("sessionId"),
-                        session.get("at"),
-                        session.get("title"),
-                    ]
-                    .map(jsonjs::template)
-                    .join(" ");
-                    for line in session.get("lines")?.as_array()? {
-                        block.push_str(&format!(
-                            "\n  {}: {}",
-                            jsonjs::template(line.get("line")),
-                            jsonjs::template(line.get("text")),
-                        ));
-                    }
-                    blocks.push(block);
-                }
-                if !blocks.is_empty() {
-                    out(&format!("{}\n", blocks.join("\n\n")));
-                }
-            }
-            Some(if sessions.is_empty() { 1 } else { 0 })
-        }
     }
 }
 
 /// What a tool answered: its result as JSON text, and the engine's note.
-type Raw = (Box<RawValue>, Option<String>);
+pub type Raw = (Box<RawValue>, Option<String>);
 
 /// Run the tool in this process, its answer as JSON text the way the app
 /// writes it (`JSON.stringify`) with its note, or the error's exit code.
-fn run_here(command: &str, tool: &str, params: Map<String, Value>) -> Result<Raw, i32> {
+pub fn run_here(command: &str, tool: &str, params: Map<String, Value>) -> Result<Raw, i32> {
     let ctx = match engine::Context::current() {
         Ok(ctx) => ctx,
         Err(error) => {
@@ -379,6 +348,34 @@ fn run_here(command: &str, tool: &str, params: Map<String, Value>) -> Result<Raw
             eprintln!("lwk {command}: {}", error.message);
             Err(error.exit_code())
         }
+    }
+}
+
+/// `tool`'s answer to `params`: the app's, asked first, else this
+/// process's. `command` names the command in messages (`chats ls`). The
+/// error's exit code, its message already on stderr.
+pub fn answer(command: &str, tool: &str, params: Map<String, Value>) -> Result<Raw, i32> {
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd.to_string_lossy().into_owned(),
+        Err(error) => {
+            eprintln!("lwk {command}: {error}");
+            return Err(2);
+        }
+    };
+    let asked = match engine::for_socket(tool, &params, std::path::Path::new(&cwd)) {
+        Some(mut call_params) => {
+            call_params.insert("cwd".into(), Value::String(cwd));
+            socket::call(tool, call_params)
+        }
+        None => Answer::Absent,
+    };
+    match asked {
+        Answer::Result(Some(raw)) => Ok((raw, None)),
+        Answer::Failed(error) => {
+            eprintln!("lwk {command}: {}", error.message);
+            Err(2)
+        }
+        Answer::Result(None) | Answer::Absent | Answer::Unsupported => run_here(command, tool, params),
     }
 }
 
@@ -413,7 +410,7 @@ pub fn run(command: &str, args: &[OsString]) -> i32 {
         None => Answer::Absent,
     };
     let raw: Option<Raw> = match asked {
-        Answer::Absent => match run_here(command, tool, parsed.params.clone()) {
+        Answer::Absent | Answer::Unsupported => match run_here(command, tool, parsed.params.clone()) {
             Ok(raw) => Some(raw),
             Err(code) => return code,
         },

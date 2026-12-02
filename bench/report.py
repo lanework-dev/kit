@@ -253,7 +253,7 @@ def notes_for(jid, kind, warm, st, outdir):
         n.append("`lwk ls` stops at 1,000 paths by default (the agent-sized answer); `lwk ls --limit 50000` is the uncapped list. `rg --files` and `fd -t f` use the same ignore rules; `find -type f` walks everything, `.git` included.")
     elif jid == "sessions":
         n.append(SESSIONS_NOTE[0])
-        n.append("`grep -r` has to read every transcript in full, including tool output, so its time grows with all the chats you ever had; `lwk sessions` reads the same files but returns one titled, de-duplicated line per session within the working folder. The counts are not alike: lwk's is sessions, grep's is matching lines.")
+        n.append("`grep -r` has to read every transcript in full, including tool output, so its time grows with all the chats you ever had; `lwk chats grep` reads the same files but returns one titled, de-duplicated line per session within the working folder. The counts are not alike: lwk's is sessions, grep's is matching lines.")
     elif jid.startswith("startup-"):
         n.append("lwk's pass-through `exec()`s the command, so the cost is lwk's own start-up (a small static binary) added to the command's. This is what every hooked Bash call pays.")
     return n

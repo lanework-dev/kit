@@ -2,6 +2,10 @@
 //! range, its whole lines, a title-sized line, and where Claude keeps a
 //! folder's conversations. Read-only: a transcript is only ever opened to
 //! read.
+//!
+//! A transcript whose name ends in `.zst` (a rollout Codex archived a while
+//! ago) is read through a zstd decoder: its offsets are those of the text
+//! inside.
 
 use super::js;
 use serde_json::{Map, Value};
@@ -19,11 +23,36 @@ const TITLE_MAX: usize = 120;
 /// One parsed line of a transcript.
 pub type Line = Map<String, Value>;
 
+/// Whether `file` is zstd-compressed, by its name.
+pub fn compressed(file: &Path) -> bool {
+    file.extension().is_some_and(|ext| ext == "zst")
+}
+
+/// `file`'s text, from its start: through a zstd decoder when it is
+/// compressed.
+///
+/// NOTE: One zstd frame is read, which is how Codex writes them.
+pub fn open(file: &Path) -> io::Result<Box<dyn Read + Send>> {
+    let handle = File::open(file)?;
+    if !compressed(file) {
+        return Ok(Box::new(handle));
+    }
+    let decoder = ruzstd::decoding::StreamingDecoder::new(io::BufReader::new(handle))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(Box::new(decoder))
+}
+
 /// Up to `length` bytes of `file` from byte `start`.
 pub fn read_range(file: &Path, start: u64, length: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if compressed(file) {
+        let mut text = open(file)?;
+        io::copy(&mut (&mut text).take(start), &mut io::sink())?;
+        text.take(length).read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    }
     let mut handle = File::open(file)?;
     handle.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
     handle.take(length).read_to_end(&mut bytes)?;
     Ok(bytes)
 }

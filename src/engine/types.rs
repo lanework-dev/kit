@@ -20,17 +20,25 @@ pub enum Tool {
     SearchText,
     SearchStructural,
     ListFiles,
-    SearchSessions,
+    SearchChats,
+    ListChats,
+    ReadChat,
+    ArchiveChats,
+    RestoreChats,
 }
 
 impl Tool {
     /// Every tool, in the order `tools/list` advertises them.
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 9] = [
         Tool::FindFiles,
         Tool::SearchText,
         Tool::SearchStructural,
         Tool::ListFiles,
-        Tool::SearchSessions,
+        Tool::SearchChats,
+        Tool::ListChats,
+        Tool::ReadChat,
+        Tool::ArchiveChats,
+        Tool::RestoreChats,
     ];
 
     pub fn name(self) -> &'static str {
@@ -39,12 +47,22 @@ impl Tool {
             Tool::SearchText => "search_text",
             Tool::SearchStructural => "search_structural",
             Tool::ListFiles => "list_files",
-            Tool::SearchSessions => "search_sessions",
+            Tool::SearchChats => "search_chats",
+            Tool::ListChats => "list_chats",
+            Tool::ReadChat => "read_chat",
+            Tool::ArchiveChats => "archive_chats",
+            Tool::RestoreChats => "restore_chats",
         }
     }
 
     pub fn parse(name: &str) -> Option<Tool> {
         Tool::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// Whether the tool changes anything: archive_chats and restore_chats,
+    /// which act only through the Lanework app (`manage.rs`).
+    pub fn mutates(self) -> bool {
+        matches!(self, Tool::ArchiveChats | Tool::RestoreChats)
     }
 
     /// Its `limit`: `KIT_TOOL_LIMITS[tool]`.
@@ -54,7 +72,10 @@ impl Tool {
             Tool::SearchText => SEARCH_TEXT_LIMIT,
             Tool::SearchStructural => SEARCH_STRUCTURAL_LIMIT,
             Tool::ListFiles => LIST_FILES_LIMIT,
-            Tool::SearchSessions => SEARCH_SESSIONS_LIMIT,
+            Tool::SearchChats => SEARCH_CHATS_LIMIT,
+            Tool::ListChats => LIST_CHATS_LIMIT,
+            Tool::ReadChat => READ_CHAT_LIMIT,
+            Tool::ArchiveChats | Tool::RestoreChats => MANAGE_CHATS_LIMIT,
         }
     }
 }
@@ -73,7 +94,15 @@ pub const LIST_FILES_LIMIT: Limit = Limit {
     default: 1000,
     max: 50_000,
 };
-pub const SEARCH_SESSIONS_LIMIT: Limit = Limit { default: 20, max: 50 };
+pub const SEARCH_CHATS_LIMIT: Limit = Limit { default: 20, max: 50 };
+/// list_chats: chats answered.
+pub const LIST_CHATS_LIMIT: Limit = Limit { default: 50, max: 200 };
+/// read_chat: tool calls listed (D9: never their output).
+pub const READ_CHAT_LIMIT: Limit = Limit { default: 100, max: 200 };
+/// archive_chats / restore_chats: chats one call may act on.
+pub const MANAGE_CHATS_LIMIT: Limit = Limit { default: 50, max: 100 };
+/// The most `ids` archive_chats and restore_chats take.
+pub const CHAT_IDS_MAX: usize = 100;
 
 /// The longest query or pattern taken, in UTF-16 units (JS `length`).
 pub const QUERY_MAX: usize = 1_000;
@@ -185,18 +214,36 @@ pub struct StructuralOptions {
     pub max_lines: usize,
 }
 
-/// `search_sessions`'s input, checked.
-// Read once the stub streams land (text.rs, sessions/, mcp/).
-#[allow(dead_code)]
+/// Which chats the chat tools may reach, and where the agents keep them.
 #[derive(Debug, Clone)]
-pub struct SessionOptions {
-    /// Only sessions run in one of these folders, as given and as real
-    /// paths (a transcript keeps the folder as the CLI saw it).
+pub struct ChatScope {
+    /// Only chats run in one of these folders or inside one, as given and
+    /// as real paths (a transcript keeps the folder as the CLI saw it).
     pub folders: Vec<String>,
-    /// The most sessions answered.
-    pub limit: usize,
-    /// The home folder the harnesses' transcripts are under.
+    /// The home folder the agents' transcripts are under.
     pub home: PathBuf,
+}
+
+/// `list_chats`' filters (and archive_chats' and restore_chats'), checked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatFilter {
+    /// Only this agent's chats.
+    pub agent: Option<ChatAgent>,
+    /// Only chats last written at or after this time (ms since 1970).
+    pub since: Option<u64>,
+    /// Only chats last written at or before this time (ms since 1970).
+    pub until: Option<u64>,
+    /// A literal, case ignored, found in the title or the first prompt.
+    pub matching: Option<String>,
+    /// Archived chats instead of active ones.
+    pub archived: bool,
+}
+
+impl ChatFilter {
+    /// Whether any filter but `archived` is set.
+    pub fn narrows(&self) -> bool {
+        self.agent.is_some() || self.since.is_some() || self.until.is_some() || self.matching.is_some()
+    }
 }
 
 // ── Answers ─────────────────────────────────────────────────────────────────
@@ -256,31 +303,146 @@ pub struct FileMatch {
     pub truncated: bool,
 }
 
-/// The agent harnesses whose transcripts `search_sessions` reads.
-// Read once the stub streams land (text.rs, sessions/, mcp/).
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+/// The agents whose chats the chat tools read.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
-pub enum SessionHarness {
+pub enum ChatAgent {
     Claude,
     Codex,
     Opencode,
 }
 
-/// A session transcript with matches.
+impl ChatAgent {
+    pub const ALL: [ChatAgent; 3] = [ChatAgent::Claude, ChatAgent::Codex, ChatAgent::Opencode];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ChatAgent::Claude => "claude",
+            ChatAgent::Codex => "codex",
+            ChatAgent::Opencode => "opencode",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<ChatAgent> {
+        ChatAgent::ALL.into_iter().find(|agent| agent.name() == name)
+    }
+}
+
+/// A chat with matches (`search_chats`).
 #[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct SessionMatch {
-    pub harness: SessionHarness,
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    /// The session's title, or its first prompt.
+#[serde(rename_all = "camelCase")]
+pub struct ChatMatch {
+    pub agent: ChatAgent,
+    pub id: String,
+    /// The chat's title, or its first prompt.
     pub title: String,
-    /// When the session was last written, ISO 8601.
-    pub at: String,
-    /// The transcript, relative to the harness's own folder.
+    /// When the chat was last written, ISO 8601.
+    pub updated_at: String,
+    /// The transcript, relative to the agent's own folder.
     pub file: String,
     pub lines: Vec<MatchLine>,
 }
+
+/// One chat as `list_chats` answers it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedChat {
+    pub agent: ChatAgent,
+    pub id: String,
+    /// The chat's title, or its first prompt.
+    pub title: String,
+    /// When the chat began, ISO 8601; null when the transcript does not say.
+    pub created_at: Option<String>,
+    /// When the chat was last written, ISO 8601.
+    pub updated_at: String,
+    /// Prompts the person typed; null when not counted (out of time, or an
+    /// older OpenCode database).
+    pub turns: Option<u64>,
+    pub archived: bool,
+    /// The folder the chat ran in.
+    pub cwd: Option<String>,
+    /// The transcript, relative to the agent's own folder.
+    pub file: String,
+}
+
+/// `list_chats`' answer.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct ChatList {
+    /// Newest first.
+    pub chats: Vec<ListedChat>,
+    /// More chats matched than `limit`.
+    pub truncated: bool,
+}
+
+/// One prompt of a chat (`read_chat`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurn {
+    /// When it was sent, ISO 8601, when the transcript says.
+    pub at: Option<String>,
+    /// The prompt, one line, cut short.
+    pub prompt: String,
+    /// Tool calls made in answer to it.
+    pub tool_calls: u64,
+}
+
+/// One tool call of a chat (`read_chat`): never its output (D9).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatToolCall {
+    /// The turn it answered, 1-based; 0 before the first prompt.
+    pub turn: u64,
+    pub name: String,
+    /// Its input, one line, cut short.
+    pub input: Option<String>,
+    /// When it was called, ISO 8601.
+    pub at: Option<String>,
+    /// From the call to its result; null when it has none.
+    pub duration_ms: Option<u64>,
+    /// Whether it failed, when the agent says.
+    pub error: Option<bool>,
+}
+
+/// A chat's token use, as its agent reports it.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+}
+
+/// `read_chat`'s answer: a compact summary, never the outputs (D9).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSummary {
+    pub agent: ChatAgent,
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    /// The model last answering.
+    pub model: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: String,
+    pub archived: bool,
+    pub file: String,
+    /// Prompts the person typed, all of them.
+    pub turn_count: u64,
+    /// The first [`CHAT_TURNS_MAX`] of them.
+    pub turns: Vec<ChatTurn>,
+    /// Tool calls made, all of them.
+    pub tool_call_count: u64,
+    /// The first `limit` of them, in order.
+    pub tool_calls: Vec<ChatToolCall>,
+    pub tokens: Option<ChatTokens>,
+    /// `turns` or `toolCalls` was cut.
+    pub truncated: bool,
+}
+
+/// The most turns `read_chat` lists.
+pub const CHAT_TURNS_MAX: usize = 100;
 
 /// `list_files`'s answer.
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
@@ -303,6 +465,8 @@ pub struct FileListing {
 /// - `aborted`: the caller went away.
 /// - `cancelled`: the caller cancelled this call (`lwk serve` only).
 /// - `busy`: too many calls at once (the socket only).
+/// - `disabled`: the Lanework app's switch for this is off (Chat
+///   management, for archive_chats and restore_chats).
 /// - `internal`: anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KitErrorCode {
@@ -314,11 +478,12 @@ pub enum KitErrorCode {
     Aborted,
     Cancelled,
     Busy,
+    Disabled,
     Internal,
 }
 
 impl KitErrorCode {
-    pub const ALL: [KitErrorCode; 9] = [
+    pub const ALL: [KitErrorCode; 10] = [
         KitErrorCode::Invalid,
         KitErrorCode::Scope,
         KitErrorCode::NotFound,
@@ -327,6 +492,7 @@ impl KitErrorCode {
         KitErrorCode::Aborted,
         KitErrorCode::Cancelled,
         KitErrorCode::Busy,
+        KitErrorCode::Disabled,
         KitErrorCode::Internal,
     ];
 
@@ -340,6 +506,7 @@ impl KitErrorCode {
             KitErrorCode::Aborted => "aborted",
             KitErrorCode::Cancelled => "cancelled",
             KitErrorCode::Busy => "busy",
+            KitErrorCode::Disabled => "disabled",
             KitErrorCode::Internal => "internal",
         }
     }

@@ -1,6 +1,6 @@
 # lanework-kit (`lwk`)
 
-Fast file, text, structural and session search for coding agents, as one small
+Fast file, text, structural and chat search for coding agents, as one small
 native binary. It is the search kit of the [Lanework](https://github.com/fuongz/lanework)
 desktop app, on the command line and as an MCP server.
 
@@ -44,7 +44,11 @@ lwk find QUERY [FOLDER]        Fuzzy-find files by path, best first
 lwk grep QUERY [PATH]          Search file contents (a literal unless -E)
 lwk sg PATTERN [PATH]          Search code by syntax (ast-grep pattern)
 lwk ls [FOLDER]                List the files rg would search
-lwk sessions QUERY [FOLDER]    Search Claude Code, Codex and OpenCode sessions
+lwk chats grep PHRASE [FOLDER] Search what was said in past Claude Code, Codex and OpenCode chats
+lwk chats ls [FOLDER]          List chats by agent, date, title or first prompt, archived
+lwk chats show ID [FOLDER]     Sum up one chat: turns, tool calls and their durations, tokens
+lwk chats archive [ID...]      Archive chats, through the Lanework app (dry run first)
+lwk chats restore [ID...]      Restore archived chats, through the Lanework app
 lwk hook on|off|status         Claude Code hook that runs plain grep -r as lwk
 lwk mcp                        Serve the kit's tools as an MCP server (stdio)
 lwk serve [--idle-exit SECS]   Answer kit calls as JSON lines on stdin/stdout
@@ -106,6 +110,44 @@ answer is always the same as without the cache.
 - When the Lanework app answers over its socket, it uses its own index.
 - `lwk serve` has this disk cache and a RAM cache on top (below).
 
+## Chats: `lwk chats`
+
+A chat is one conversation with Claude Code, Codex or OpenCode. `lwk chats`
+reads them where the agents keep them, only those run in the working
+folder or a folder inside it, and never deletes one.
+
+```sh
+lwk chats grep "kit socket"                  # what was said, newest first
+lwk chats ls --agent codex --since 7d        # chats by agent and date
+lwk chats ls --match "fix the build"         # in the title or first prompt
+lwk chats ls --archived                      # archived ones
+lwk chats show 0199a1b2-…                    # turns, tool calls with durations, tokens
+lwk chats archive --agent codex --match test # dry run: the list and a token
+lwk chats archive --agent codex --match test --confirm 1796…-9f3c…
+```
+
+- `ls` filters: `--agent claude|codex|opencode`, `--since WHEN`, `--until
+  WHEN` (last written; WHEN is `2026-11-18`, an ISO time, or `30m`, `12h`,
+  `7d`, `2w`), `--match TEXT`, `--archived`. Each chat comes with its turn
+  count: the prompts typed.
+- `show` gives the turns, each tool call with the turn it answered, its
+  input on one line, how long it took and whether it failed, and the
+  tokens. Never a tool's output. `--limit N` lists N tool calls (100 by
+  default, 200 at most).
+- Archived chats are read too: Lanework's Claude archive
+  (`~/.claude/archived_sessions/`) and Codex's own
+  (`~/.codex/archived_sessions/`, compressed `.jsonl.zst` included).
+- `archive` and `restore` take ids, the `ls` filters, or both. They act
+  only through the Lanework app, so its chat list follows, and only with
+  **Chat management** on (Settings → Harness → Lanework; off by default).
+  Without the app, or with the switch off, they refuse and say so. First
+  they show what they would do and a token; `--confirm TOKEN` acts on
+  exactly that list, `--yes` acts at once. OpenCode chats are skipped.
+
+`--json` prints the tool's answer. Every answer, and the socket methods the
+app answers for archive and restore, is in [contract/chats.md](contract/chats.md).
+`lwk sessions` is gone: it is `lwk chats grep`.
+
 ## `lwk serve`
 
 `lwk serve` is one long-lived process that answers the kit's calls as JSON
@@ -147,8 +189,11 @@ through one process, next to the CLI's.
 ## MCP setup
 
 `lwk mcp` serves the kit over stdio. The server name is `lanework-kit`; its
-tools are `find_files`, `search_text`, `search_structural`, `list_files` and
-`search_sessions`. Each runs in the folder the agent was started in.
+tools are `find_files`, `search_text`, `search_structural`, `list_files`,
+`search_chats`, `list_chats` and `read_chat`, and `archive_chats` and
+`restore_chats` while the Lanework app has Chat management on (only then
+does `tools/list` name them). Each runs in the folder the agent was
+started in. `search_sessions` is now `search_chats`.
 
 Each tool takes `path` for the folder it runs in; `folder` is its older name
 and is still accepted (giving both, with different values, is an error).
@@ -229,6 +274,7 @@ lwk stands on these projects. Licenses are those of the versions in
 | [ast-grep](https://github.com/ast-grep/ast-grep) (`ast-grep-core`, `ast-grep-language`) | structural search | MIT |
 | [tree-sitter](https://github.com/tree-sitter/tree-sitter) and the grammars for ts/tsx, js/jsx, json, css, html, python, rust and go (`tree-sitter-typescript`, `-javascript`, `-json`, `-css`, `-html`, `-python`, `-rust`, `-go`, from the [tree-sitter org](https://github.com/tree-sitter)) | parsing | MIT (each repository's own license) |
 | [neo_frizbee](https://github.com/saghen/frizbee) (`neo_frizbee`), the SIMD Smith-Waterman matcher [fff](https://github.com/dmtrKovalenko/fff) uses | fuzzy file finding | MIT |
+| [ruzstd](https://github.com/KillingSpark/zstd-rs) (`ruzstd`), a pure-Rust zstd decoder | reading the chats Codex archived compressed | MIT |
 | [fff](https://github.com/dmtrKovalenko/fff)'s ranking, ported (`fff-search`'s `FilePicker::fuzzy_search` and query parser); no fff code is a dependency | how `lwk find` orders and parses queries | MIT |
 | [rtk-ai/rtk](https://github.com/rtk-ai/rtk) | inspiration only, no code used; its lesson: rewriting is opt-in only | Apache-2.0 |
 | [Lanework desktop app](https://github.com/fuongz/lanework) | origin: lwk began as the app's kit client | MIT (this repo's `LICENSE` and the app's are both "Copyright (c) 2026 fuongz") |

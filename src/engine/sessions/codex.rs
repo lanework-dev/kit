@@ -1,16 +1,17 @@
-//! Codex's rollouts: `<codex home>/sessions/YYYY/MM/DD/rollout-….jsonl`.
+//! Codex's rollouts: `<codex home>/sessions/YYYY/MM/DD/rollout-….jsonl`,
+//! and those `codex archive` moved to `<codex home>/archived_sessions/`
+//! (one flat folder; `.jsonl.zst` once Codex compressed them).
 //!
 //! A thread a conversation spawned counts as that conversation; Codex's own
 //! helpers (approval reviews) are skipped.
 
 use super::js;
-use super::jsonl::{lines, parse_line, read_range, tidy, Line, META_CHUNK};
-use super::prompt::typed;
+use super::jsonl::{self, lines, parse_line, read_range, tidy, Line, META_CHUNK};
+use super::prompt::{turn, typed};
 use super::util::parallel_map;
 use super::{candidate, is_uuid, Candidate, Described, Kind, Scope};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -31,33 +32,78 @@ fn names_in(path: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Every rollout on the machine: the tree is three folders deep.
+/// Whether `file` is named as a rollout: `rollout-….jsonl`, or
+/// `.jsonl.zst` when `compressed` ones count (the archive's).
+fn is_rollout(file: &Path, compressed: bool) -> bool {
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.starts_with("rollout-")
+        && (name.ends_with(".jsonl") || (compressed && name.ends_with(".jsonl.zst")))
+}
+
+/// Every live rollout on the machine: the tree is three folders deep.
 fn rollouts(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for year in names_in(root) {
         for month in names_in(&year) {
             for day in names_in(&month) {
-                for file in names_in(&day) {
-                    let name = file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if name.starts_with("rollout-") && name.ends_with(".jsonl") {
-                        out.push(file);
-                    }
-                }
+                out.extend(names_in(&day).into_iter().filter(|file| is_rollout(file, false)));
             }
         }
     }
     out
 }
 
-/// Codex's rollouts whose `session_meta` names a folder of `scope`: Codex
-/// keeps every folder's in one tree.
+/// Every archived rollout: one flat folder.
+fn archived_rollouts(root: &Path) -> Vec<PathBuf> {
+    names_in(root)
+        .into_iter()
+        .filter(|file| is_rollout(file, true))
+        .collect()
+}
+
+/// Codex's live rollouts whose `session_meta` names a folder of `scope`:
+/// Codex keeps every folder's in one tree.
 pub fn candidates(home: &Path, scope: &Scope) -> Vec<Candidate> {
-    let files: Vec<Candidate> = rollouts(&dir(home).join("sessions"))
+    in_scope(rollouts(&dir(home).join("sessions")), scope, false)
+}
+
+/// Codex's archived rollouts whose `session_meta` names a folder of `scope`.
+pub fn archived(home: &Path, scope: &Scope) -> Vec<Candidate> {
+    in_scope(archived_rollouts(&dir(home).join("archived_sessions")), scope, true)
+}
+
+/// Every rollout, live or archived, whose file name ends in `id`: Codex
+/// names it `rollout-<time>-<id>.jsonl`. Only those are opened.
+pub fn named(home: &Path, scope: &Scope, id: &str) -> Vec<Candidate> {
+    let ends = |file: &PathBuf| {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.ends_with(&format!("-{id}.jsonl")) || name.ends_with(&format!("-{id}.jsonl.zst"))
+    };
+    let mut out = in_scope(
+        rollouts(&dir(home).join("sessions")).into_iter().filter(ends).collect(),
+        scope,
+        false,
+    );
+    out.extend(in_scope(
+        archived_rollouts(&dir(home).join("archived_sessions")).into_iter().filter(ends).collect(),
+        scope,
+        true,
+    ));
+    out
+}
+
+/// `paths` as candidates, each with its `session_meta`, those in `scope`.
+fn in_scope(paths: Vec<PathBuf>, scope: &Scope, archived: bool) -> Vec<Candidate> {
+    let files: Vec<Candidate> = paths
         .into_iter()
         .filter_map(|path| candidate(Kind::Codex, path, None))
+        .map(|mut file| {
+            file.archived = archived;
+            file
+        })
         .collect();
     let metas = parallel_map(&files, |file| meta(&file.path));
     files
@@ -78,7 +124,7 @@ pub fn candidates(home: &Path, scope: &Scope) -> Vec<Candidate> {
 /// A rollout's `session_meta` payload: in the first `META_CHUNK` bytes, on
 /// a whole line.
 fn meta(path: &Path) -> Option<Line> {
-    let mut handle = File::open(path).ok()?;
+    let mut handle = jsonl::open(path).ok()?;
     let limit = META_CHUNK as usize;
     let mut data: Vec<u8> = Vec::new();
     let mut piece = [0u8; 32 * 1024];
@@ -189,28 +235,65 @@ pub fn described(file: &Candidate, names: &HashMap<String, String>) -> Option<De
         .get(&session_id)
         .filter(|name| !name.is_empty())
         .map(|name| tidy(name));
-    if title.is_none() && matches!(role, Role::Conversation) {
+    let mut first_prompt = None;
+    let mut created = meta.get("timestamp").and_then(Value::as_str).map(str::to_owned);
+    if matches!(role, Role::Conversation) {
         let head = lines(&read_range(&file.path, 0, META_CHUNK).ok()?, true);
-        title = head.iter().filter_map(prompt).find(|t| !t.is_empty());
+        first_prompt = head.iter().filter_map(item_prompt).find(|t| !t.is_empty());
+        if created.is_none() {
+            created = head
+                .iter()
+                .find_map(|line| line.get("timestamp").and_then(Value::as_str))
+                .map(str::to_owned);
+        }
+        if title.is_none() {
+            title = head.iter().filter_map(prompt).find(|t| !t.is_empty());
+        }
     }
     Some(Described {
         session_id,
         title: title.unwrap_or_else(|| "Codex conversation".to_owned()),
         cwd: meta.get("cwd").and_then(Value::as_str).map(str::to_owned),
+        created,
+        first_prompt,
+        spawned: matches!(role, Role::Spawned(_)),
     })
 }
 
-/// The prompt a rollout line holds, if somebody typed it.
+/// Whether a rollout line is an `event_msg` of the person's prompt (older
+/// CLIs log one per turn), and what it said as a turn.
+pub fn event_prompt(line: &Line) -> Option<Option<String>> {
+    let payload = line.get("payload")?.as_object()?;
+    (line.get("type").and_then(Value::as_str) == Some("event_msg")
+        && payload.get("type").and_then(Value::as_str) == Some("user_message"))
+    .then(|| payload.get("message").and_then(Value::as_str).and_then(turn))
+}
+
+/// The prompt a user `response_item` holds as a turn, if the person sent it.
+pub fn item_prompt(line: &Line) -> Option<String> {
+    if line.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    prompt_with(line, turn)
+}
+
+/// The prompt a rollout line holds, if somebody typed it: the rail's
+/// title rule.
+fn prompt(line: &Line) -> Option<String> {
+    prompt_with(line, typed)
+}
+
+/// The prompt a rollout line holds, read by `rule`.
 ///
 /// Older CLIs log it as an `event_msg`; newer ones only as the user's
 /// `response_item`, whose first turn is the AGENTS.md Codex injected. That
 /// turn is skipped like any tagged context.
-fn prompt(line: &Line) -> Option<String> {
+fn prompt_with(line: &Line, rule: fn(&str) -> Option<String>) -> Option<String> {
     let payload = line.get("payload")?.as_object();
     let kind = line.get("type").and_then(Value::as_str);
     let payload_type = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
     if kind == Some("event_msg") && payload_type == Some("user_message") {
-        return payload?.get("message")?.as_str().and_then(typed);
+        return payload?.get("message")?.as_str().and_then(rule);
     }
     let payload = payload?;
     if kind != Some("response_item")
@@ -229,7 +312,7 @@ fn prompt(line: &Line) -> Option<String> {
         if text.starts_with("# AGENTS.md") {
             return None;
         }
-        if let Some(found) = typed(text) {
+        if let Some(found) = rule(text) {
             return Some(found);
         }
     }

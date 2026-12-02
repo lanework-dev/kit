@@ -1,6 +1,8 @@
 //! The running app's kit socket (`electron/main/kit-socket.ts` has the wire
 //! format): one call per connection, one JSON line each way. Shared by
-//! `lwk find|grep|sg|ls|sessions` (`kit.rs`) and `lwk mcp` (`mcp/`).
+//! `lwk find|grep|sg|ls|chats` (`kit.rs`, `chats.rs`), `lwk mcp` (`mcp/`)
+//! and archive_chats / restore_chats (`manage.rs`, which only the app
+//! answers: `contract/chats.md`).
 //!
 //! No socket file, a refused or slow connect (over [`CONNECT`]), a
 //! connection closed before the answer, an answer that is not JSON, or an
@@ -33,6 +35,9 @@ const ANSWER: Duration = Duration::from_secs(60);
 pub enum Answer {
     /// No app to answer: run the tool without it.
     Absent,
+    /// The app does not know the method (`invalid`, "Unknown method: …"):
+    /// it is older than this lwk. A tool that only reads runs without it.
+    Unsupported,
     /// The app's error for this call.
     Failed(KitError),
     /// The app's result, as it came; None when the answer had none.
@@ -66,10 +71,15 @@ fn skipped(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+/// Whether `LWK_NO_SOCKET` turns the socket off in this process.
+pub fn turned_off() -> bool {
+    skipped(std::env::var_os("LWK_NO_SOCKET").as_deref())
+}
+
 /// Call `method` in the running app with `params`. [`Answer::Absent`]
 /// without connecting when `LWK_NO_SOCKET` says so.
 pub fn call(method: &str, params: Map<String, Value>) -> Answer {
-    if skipped(std::env::var_os("LWK_NO_SOCKET").as_deref()) {
+    if turned_off() {
         return Answer::Absent;
     }
     let path = paths::app_home().join("run").join("kit.sock");
@@ -138,6 +148,9 @@ pub fn call(method: &str, params: Map<String, Value>) -> Answer {
         None | Some(Value::Null) => String::new(),
         message => jsonjs::template(message),
     };
+    if code == KitErrorCode::Invalid && message.starts_with("Unknown method") {
+        return Answer::Unsupported;
+    }
     Answer::Failed(KitError::new(code, message))
 }
 

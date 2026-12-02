@@ -6,7 +6,8 @@
 //! lwk grep QUERY [PATH]          search_text
 //! lwk sg PATTERN [PATH]          search_structural
 //! lwk ls [FOLDER]                list_files
-//! lwk sessions QUERY [FOLDER]    search_sessions
+//! lwk chats grep|ls|show|archive|restore
+//!                                the chat tools        (chats.rs, manage.rs)
 //! lwk rewrite                    Claude Code's PreToolUse hook (rewrite.rs)
 //! lwk mcp                        the kit as an MCP server (mcp/)
 //! lwk serve [--idle-exit SECS]   the kit over stdin/stdout, long-lived (serve/)
@@ -27,10 +28,12 @@
 //!
 //! The crate is `lanework-kit`; its one binary is `lwk`.
 
+mod chats;
 mod engine;
 mod hook;
 mod jsonjs;
 mod kit;
+mod manage;
 mod mcp;
 mod passthrough;
 mod paths;
@@ -56,7 +59,14 @@ Usage:
   lwk grep QUERY [PATH]         Search file contents (a literal unless -E)
   lwk sg PATTERN [PATH]         Search code by syntax (ast-grep pattern)
   lwk ls [FOLDER]               List the files rg would search
-  lwk sessions QUERY [FOLDER]   Search Claude Code, Codex and OpenCode sessions
+  lwk chats grep PHRASE [FOLDER]
+                                Search what was said in past Claude Code,
+                                Codex and OpenCode chats
+  lwk chats ls [FOLDER]         List chats by agent, date, title, archived
+  lwk chats show ID [FOLDER]    Sum up one chat: turns, tool calls, tokens
+  lwk chats archive|restore [ID...]
+                                Archive or restore chats, through the
+                                Lanework app (lwk chats help has the rest)
   lwk hook on|off|status        Claude Code hook that runs plain grep -r as lwk
   lwk mcp                       Serve the kit's tools as an MCP server (stdio)
   lwk serve [--idle-exit SECS]  Answer kit calls as JSON lines on stdin/stdout
@@ -64,7 +74,7 @@ Usage:
 
 Options:
   --json                Print the tool's JSON answer
-  --limit N             How many results (files, paths or sessions). grep and
+  --limit N             How many results (files, paths or chats). grep and
                         sg: files, each with all its matching lines, up to
                         --max-lines lines in total
   --max-lines N         grep, sg: matching lines in total, over all files
@@ -98,7 +108,8 @@ turns it off; deleting the folder is always safe.
 The tools ask the running Lanework app first, over its socket
 ($LANEWORK_HOME/run/kit.sock), and run in-process when it does not answer.
 LWK_NO_SOCKET=1 (any value but empty or 0) never asks it: find, grep, sg, ls,
-sessions and lwk mcp all run in-process.
+chats and lwk mcp all run in-process (and chats archive and restore,
+which only the app does, refuse).
 ";
 
 /// Write `text` to stdout whole. A closed pipe (`lwk ls | head`) is not an
@@ -139,7 +150,8 @@ fn main() {
             }
             0
         }
-        Some(command @ ("find" | "grep" | "sg" | "ls" | "sessions")) => kit::run(command, &rest),
+        Some(command @ ("find" | "grep" | "sg" | "ls")) => kit::run(command, &rest),
+        Some("chats") => chats::run(&rest),
         Some("rewrite") => rewrite::run_hook(),
         Some("mcp") => mcp::run(),
         Some("serve") => serve::run(&rest),

@@ -1,9 +1,12 @@
 //! `lwk mcp`: the lanework-kit MCP server over stdio (newline-delimited
-//! JSON-RPC 2.0), serving the five kit tools of `contract/kit.json`
+//! JSON-RPC 2.0), serving the kit tools of `contract/kit.json`
 //! (`electron/mcp-kit/server.ts` in the app).
 //!
 //! - Each call goes to the app's kit socket first and runs in-process
 //!   (`engine::run_noted`) when no app answers, as `kit.rs` does.
+//! - archive_chats and restore_chats act only through the app
+//!   (`manage.rs`), and `tools/list` names them only while the app says
+//!   Chat management is on (V4); asked anyway, they refuse with what to do.
 //! - Scope: the working folder at start, and folders under it that a call
 //!   names; never wider. A cwd that is `/` or the home folder searches
 //!   nothing (the engine refuses it).
@@ -14,8 +17,8 @@
 //! NOTE: stdout is the protocol channel; logs go to stderr.
 
 
-use crate::engine::{self, types::KitError};
-use crate::socket;
+use crate::engine::{self, types::KitError, types::Tool};
+use crate::{manage, socket};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -35,7 +38,9 @@ const INSTRUCTIONS: &str = concat!(
     "- Text in files: search_text (`query` is literal; `regex: true` for a pattern; `case_sensitive`; `globs` such as `*.ts` or `!*.test.ts`), not grep -r, rg or git grep.\n",
     "- Code by its shape (definitions, calls, imports, JSX): search_structural with an ast-grep `pattern` and `lang`, e.g. `useEffect($A, [])` (tsx), `def $F($$$ARGS): $$$BODY` (python), `fn $F($$$ARGS) -> $R { $$$BODY }` (rust), not a regex grep.\n",
     "- The files under a folder: list_files, not ls -R or `find . -type f`.\n",
-    "- What an earlier Claude Code, Codex or OpenCode conversation in this project said or did: search_sessions (`query`), not grep over ~/.claude or ~/.codex.\n",
+    "- What an earlier Claude Code, Codex or OpenCode chat in this project said or did: search_chats (`query`), not grep over ~/.claude or ~/.codex.\n",
+    "- Which chats there are (by `agent`, `since`/`until`, `match` on the title or first prompt, `archived`): list_chats; one chat's turns, tool calls with their durations, and tokens: read_chat (`id`), never its tool output.\n",
+    "- archive_chats / restore_chats (only listed while the Lanework app allows it): call once without `confirm` to see the list and get a token, show it to the user, then call again with `confirm` set to that token.\n",
     "Every tool runs in the folder you started in, or a folder under it passed as `path` (`folder` is its older name); search_text and search_structural also take one file as `path`. Paths in answers are relative to the folder searched; a file searched alone is answered by its name.\n",
     "Answers are already capped (`limit` counts files, `max_lines` lines), so do not pipe them through head. Once a search gives you the file and line, read just that part with your file-reading tool (an offset and a limit), not cat, head or sed -n. If your tools load on demand, load these before your first search."
 );
@@ -78,13 +83,16 @@ impl Session {
             .map(|list| {
                 list.iter()
                     .map(|tool| {
+                        let read_only = tool.get("readOnly").and_then(Value::as_bool).unwrap_or(true);
                         json!({
                             "name": tool.get("name"),
                             "description": tool.get("description"),
                             "inputSchema": tool.get("inputSchema"),
                             "annotations": {
-                                "readOnlyHint": tool.get("readOnly").and_then(Value::as_bool).unwrap_or(true),
+                                "readOnlyHint": read_only,
+                                // Archiving moves a chat, and restoring moves it back.
                                 "destructiveHint": false,
+                                "idempotentHint": read_only,
                                 "openWorldHint": false,
                             },
                         })
@@ -138,12 +146,46 @@ impl Session {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": self.tools })),
+            "tools/list" => Ok(json!({ "tools": self.listed() })),
             "tools/call" => self.call(params),
             "resources/list" => Ok(json!({ "resources": [] })),
             "prompts/list" => Ok(json!({ "prompts": [] })),
             _ => Err(Rpc::new(METHOD_NOT_FOUND, format!("unknown method {method}"))),
         }
+    }
+
+    /// The context a call runs in: the working folder, as the only root.
+    fn context(&self) -> Result<engine::Context, KitError> {
+        let cwd = self
+            .cwd
+            .clone()
+            .ok_or_else(|| KitError::internal("The working folder cannot be read."))?;
+        Ok(engine::Context {
+            roots: vec![cwd.clone()],
+            home: crate::paths::home_dir().unwrap_or_default(),
+            cwd,
+        })
+    }
+
+    /// `tools/list`'s tools: archive_chats and restore_chats only while the
+    /// app lets them act.
+    fn listed(&self) -> Vec<Value> {
+        let manage = std::cell::OnceCell::new();
+        self.tools
+            .iter()
+            .filter(|tool| {
+                let mutates = tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(Tool::parse)
+                    .is_some_and(Tool::mutates);
+                !mutates
+                    || *manage.get_or_init(|| {
+                        self.context().is_ok_and(|ctx| manage::enabled(&socket::call, &ctx))
+                    })
+            })
+            .cloned()
+            .collect()
     }
 
     fn call(&self, params: &Value) -> Result<Value, Rpc> {
@@ -184,6 +226,11 @@ impl Session {
             Some(Value::Object(map)) => map.clone(),
             Some(_) => return Err(KitError::invalid("arguments must be an object.")),
         };
+        if let Some(tool) = Tool::parse(name).filter(|tool| tool.mutates()) {
+            let ctx = self.context()?;
+            return manage::run(tool, &Value::Object(args), &ctx, false, &socket::call)
+                .map(|result| (result, None));
+        }
         let cwd = self
             .cwd
             .clone()
@@ -207,14 +254,11 @@ impl Session {
                 }
             }
             socket::Answer::Failed(failure) => return Err(failure),
-            // No result, or one that is not JSON: run it here.
-            socket::Answer::Result(None) | socket::Answer::Absent => {}
+            // No result, one that is not JSON, or an app older than the
+            // tool: run it here.
+            socket::Answer::Result(None) | socket::Answer::Absent | socket::Answer::Unsupported => {}
         }
-        let ctx = engine::Context {
-            roots: vec![cwd.clone()],
-            home: crate::paths::home_dir().unwrap_or_default(),
-            cwd,
-        };
+        let ctx = self.context()?;
         engine::run_noted(name, &Value::Object(args), &ctx)
             .map(|answered| (answered.result, fixed_note.or(answered.note)))
     }
@@ -226,7 +270,7 @@ fn answer_of(name: &str, result: Value, note: Option<String>) -> Value {
     let mut answer = match name {
         "find_files" => json!({ "files": result }),
         "search_text" | "search_structural" => json!({ "matches": result }),
-        "search_sessions" => json!({ "sessions": result }),
+        "search_chats" => json!({ "chats": result }),
         _ => result,
     };
     if let (Some(note), Some(object)) = (note, answer.as_object_mut()) {
@@ -316,7 +360,13 @@ mod tests {
     #[test]
     fn every_tool_takes_path_and_folder() {
         let session = Session::new();
-        assert_eq!(session.tools.len(), 5);
+        let names: Vec<&str> = session.tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            ["find_files", "search_text", "search_structural", "list_files", "search_chats",
+             "list_chats", "read_chat", "archive_chats", "restore_chats"]
+        );
+        assert!(!names.contains(&"search_sessions"));
         for tool in &session.tools {
             let properties = &tool["inputSchema"]["properties"];
             assert!(properties.get("path").is_some(), "{}", tool["name"]);

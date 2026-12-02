@@ -1,6 +1,6 @@
-//! The kit's engine, in-process (`electron/kit/core.ts` in Rust): the five
+//! The kit's engine, in-process (`electron/kit/core.ts` in Rust): the
 //! tools, the params check each one runs, and [`run_noted`], the one dispatch
-//! `lwk` (and later the MCP server) share.
+//! `lwk`, the MCP server and `lwk serve` share.
 //!
 //! - The dispatcher checks params and resolves the path ([`scope`]); the
 //!   search modules get a real, in-scope folder (search_text and
@@ -8,8 +8,12 @@
 //! - `path` names the folder or file; `folder` is its older name, taken
 //!   as an alias. Both given and different is `invalid`.
 //! - Each answer has the socket's `result` shape: an array of hits for
-//!   find_files, search_text, search_structural and search_sessions, and
-//!   `{files, truncated}` for list_files.
+//!   find_files, search_text, search_structural and search_chats,
+//!   `{files, truncated}` for list_files, `{chats, truncated}` for
+//!   list_chats and the summary for read_chat.
+//! - archive_chats and restore_chats act only through the Lanework app
+//!   (`crate::manage`); here they are refused. [`manage_request`] checks
+//!   their params for it.
 //! - Every failure is a [`KitError`] with a code.
 
 pub mod cache;
@@ -27,8 +31,9 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use scope::Target;
 use types::{
-    Answered, FindOptions, KitError, Limit, SessionOptions, StructuralLang, StructuralOptions,
-    TextOptions, Tool, FOLDER_MAX, GLOBS_MAX, GLOB_MAX, MAX_LINES, QUERY_MAX,
+    Answered, ChatAgent, ChatFilter, ChatScope, FindOptions, KitError, Limit, StructuralLang,
+    StructuralOptions, TextOptions, Tool, CHAT_IDS_MAX, FOLDER_MAX, GLOBS_MAX, GLOB_MAX, MAX_LINES,
+    QUERY_MAX,
 };
 
 /// Who is calling, and what it may reach.
@@ -105,16 +110,151 @@ pub fn run_noted(tool: &str, params: &Value, ctx: &Context) -> Result<Answered, 
             let root = folder_for(tool, path, ctx)?;
             plain(to_value(files::list_files(&root, limit)?)?)
         }
-        Tool::SearchSessions => {
+        Tool::SearchChats => {
             let query = text(raw, "query", QUERY_MAX)?;
-            let options = SessionOptions {
-                folders: session_folders(tool, path, ctx)?,
-                limit,
-                home: ctx.home.clone(),
-            };
-            plain(to_value(sessions::search_sessions(query, &options)?)?)
+            let chats = chat_scope(tool, path, ctx)?;
+            plain(to_value(sessions::search_chats(query, &chats, limit)?)?)
+        }
+        Tool::ListChats => {
+            let filter = filter_of(raw)?;
+            let chats = chat_scope(tool, path, ctx)?;
+            plain(to_value(sessions::list::list_chats(&filter, &chats, limit, true)?)?)
+        }
+        Tool::ReadChat => {
+            let id = text(raw, "id", 100)?.trim().to_owned();
+            let agent = agent_of(raw.get("agent"))?;
+            let chats = chat_scope(tool, path, ctx)?;
+            plain(to_value(sessions::read::read_chat(&id, agent, &chats, limit)?)?)
+        }
+        Tool::ArchiveChats | Tool::RestoreChats => Err(KitError::invalid(format!(
+            "{} acts through the Lanework app: call it from lwk mcp or lwk chats, not here.",
+            tool.name()
+        ))),
+    }
+}
+
+/// What archive_chats or restore_chats was asked, checked.
+#[derive(Debug, Clone)]
+pub struct ManageRequest {
+    /// The chats named; empty when the filter alone picks them.
+    pub ids: Vec<String>,
+    /// The filter; `archived` is what the action needs (restore: true).
+    pub filter: ChatFilter,
+    /// The token a dry run gave, to act.
+    pub confirm: Option<String>,
+    /// The most chats the call may act on.
+    pub limit: usize,
+    pub chats: ChatScope,
+}
+
+/// archive_chats' or restore_chats' params, checked: ids or a filter (at
+/// least one), `confirm`, `limit` and the scope.
+pub fn manage_request(tool: Tool, params: &Value, ctx: &Context) -> Result<ManageRequest, KitError> {
+    let raw = object_of(params)?;
+    let path = path_of(raw)?;
+    let limit = limit_of(raw.get("limit"), tool.limits())?;
+    if !absent(raw.get("archived")) {
+        return Err(KitError::invalid(format!(
+            "{} takes no archived: archive_chats acts on active chats, restore_chats on archived ones.",
+            tool.name()
+        )));
+    }
+    let mut filter = filter_of(raw)?;
+    filter.archived = tool == Tool::RestoreChats;
+    let ids = ids_of(raw.get("ids"))?;
+    if ids.is_empty() && !filter.narrows() {
+        return Err(KitError::invalid(format!(
+            "{} needs ids, or a filter (agent, since, until, match) that picks the chats.",
+            tool.name()
+        )));
+    }
+    let confirm = optional_text(raw, "confirm", 200)?.map(str::to_owned);
+    Ok(ManageRequest {
+        ids,
+        filter,
+        confirm,
+        limit,
+        chats: chat_scope(tool, path, ctx)?,
+    })
+}
+
+/// The chats a chat tool may reach: the folders [`session_folders`] gives.
+fn chat_scope(tool: Tool, path: Option<&str>, ctx: &Context) -> Result<ChatScope, KitError> {
+    Ok(ChatScope {
+        folders: session_folders(tool, path, ctx)?,
+        home: ctx.home.clone(),
+    })
+}
+
+fn agent_of(value: Option<&Value>) -> Result<Option<ChatAgent>, KitError> {
+    if absent(value) {
+        return Ok(None);
+    }
+    match value.and_then(Value::as_str).and_then(ChatAgent::parse) {
+        Some(agent) => Ok(Some(agent)),
+        None => Err(KitError::invalid("agent must be one of claude, codex, opencode.")),
+    }
+}
+
+/// A time `since` or `until` names: ISO 8601, a date (UTC), or how long
+/// ago (`30m`, `12h`, `7d`, `2w`).
+fn when_of(raw: &Map<String, Value>, key: &str, end: bool) -> Result<Option<u64>, KitError> {
+    let Some(text) = optional_text(raw, key, 64)? else {
+        return Ok(None);
+    };
+    sessions::util::parse_when(text, end).map(Some).ok_or_else(|| {
+        KitError::invalid(format!(
+            "{key} must be a date (2026-11-18), a time (2026-11-18T09:30:00Z) or how long ago (30m, 12h, 7d, 2w)."
+        ))
+    })
+}
+
+/// list_chats' filters: `agent`, `since`, `until`, `match`, `archived`.
+fn filter_of(raw: &Map<String, Value>) -> Result<ChatFilter, KitError> {
+    let matching = optional_text(raw, "match", QUERY_MAX)?
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let filter = ChatFilter {
+        agent: agent_of(raw.get("agent"))?,
+        since: when_of(raw, "since", false)?,
+        until: when_of(raw, "until", true)?,
+        matching,
+        archived: flag(raw, "archived")?.unwrap_or(false),
+    };
+    if let (Some(since), Some(until)) = (filter.since, filter.until) {
+        if since > until {
+            return Err(KitError::invalid("since is after until."));
         }
     }
+    Ok(filter)
+}
+
+/// `ids`: chat ids, [`CHAT_IDS_MAX`] at most, duplicates dropped.
+fn ids_of(value: Option<&Value>) -> Result<Vec<String>, KitError> {
+    if absent(value) {
+        return Ok(Vec::new());
+    }
+    let list = match value {
+        Some(Value::Array(list)) if list.len() <= CHAT_IDS_MAX => list,
+        _ => {
+            return Err(KitError::invalid(format!(
+                "ids must be a list of {CHAT_IDS_MAX} chat ids at most."
+            )))
+        }
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for id in list {
+        let Some(id) = id.as_str().map(str::trim).filter(|id| sessions::read::is_chat_id(id)) else {
+            return Err(KitError::invalid(
+                "Each id must be a chat's id: a UUID (Claude Code, Codex) or ses_… (OpenCode).",
+            ));
+        };
+        if !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 /// search_structural's pattern fix ([`structural::fix_ahead`]), made in
@@ -203,8 +343,8 @@ fn folder_for(tool: Tool, path: Option<&str>, ctx: &Context) -> Result<PathBuf, 
     }
 }
 
-/// The folders whose sessions `search_sessions` reads: `folder` as given
-/// and as its real path, or every root both ways when unset.
+/// The folders whose chats the chat tools reach: `folder` as given and as
+/// its real path, or every root both ways when unset.
 fn session_folders(
     tool: Tool,
     folder: Option<&str>,
@@ -419,7 +559,8 @@ mod tests {
         for (tool, params) in [
             ("find_files", json!({"query": "a", "path": "src/a.rs"})),
             ("list_files", json!({"path": "src/a.rs"})),
-            ("search_sessions", json!({"query": "a", "folder": "src/a.rs"})),
+            ("search_chats", json!({"query": "a", "folder": "src/a.rs"})),
+            ("list_chats", json!({"path": "src/a.rs"})),
         ] {
             let error = run_noted(tool, &params, &ctx).unwrap_err();
             assert_eq!(error.code, KitErrorCode::Invalid, "{tool}");

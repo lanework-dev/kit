@@ -39,6 +39,44 @@ pub fn typed(text: &str) -> Option<String> {
     Some(tidy(&mentions_as_names(clean)))
 }
 
+/// A prompt the person sent, as a turn: what [`typed`] takes, and also
+/// what starts with a tag but was still sent by the person. A slash command
+/// (`<command-name>`) reads `/name args`, a shell command (`<bash-input>`)
+/// `!command`, and a prompt the Lanework app wrapped (`<lanework_…>`, a
+/// handoff summary before it) the text after the wrapper.
+///
+/// What a CLI put in the turn for itself (command output, caveats,
+/// reminders, task notices) is `None`, as are tool results.
+pub fn turn(text: &str) -> Option<String> {
+    if let Some(found) = typed(text) {
+        return Some(found);
+    }
+    let clean = js::trim(text);
+    let inner = |tag: &str| {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = clean.find(&open)? + open.len();
+        let end = clean[start..].find(&close)? + start;
+        Some(js::trim(&clean[start..end]).to_owned())
+    };
+    if clean.starts_with("<command-name>") {
+        let name = inner("command-name")?;
+        let args = inner("command-args").unwrap_or_default();
+        return Some(tidy(&format!("{name} {args}")));
+    }
+    if clean.starts_with("<bash-input>") {
+        return Some(tidy(&format!("!{}", inner("bash-input")?)));
+    }
+    if clean.starts_with("<lanework_") {
+        let after = clean.rfind("</lanework_").and_then(|at| {
+            let rest = &clean[at..];
+            rest.find('>').map(|end| js::trim(&rest[end + 1..]))
+        })?;
+        return (!after.is_empty() && !after.starts_with('<')).then(|| tidy(&mentions_as_names(after)));
+    }
+    None
+}
+
 /// `text` with each path mention as the file's name: `@"/Users/me/a b/c.csv"`
 /// reads `c.csv` (`mentionsAsNames`; `MENTION` is
 /// `/(?<=^|\s)@(?:"((?:[^"\\]|\\.)*)"|(\S+))/g`). A mention with no `/` or

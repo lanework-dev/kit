@@ -15,11 +15,12 @@
 
 use super::js::{self, Finder};
 use super::jsonl::{tidy, tidy_max};
+use super::read::{Raw, RawCall, RawTurn};
 use super::scan::LINES_PER_SESSION;
 use super::snippet::{said, snippet_from};
 use super::util::iso8601;
 use super::Scope;
-use crate::engine::types::{MatchLine, SessionHarness, SessionMatch};
+use crate::engine::types::{ChatAgent, ChatMatch, ChatTokens, MatchLine};
 use crate::paths;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -188,7 +189,7 @@ pub fn search(
     scope: &Scope,
     limit: usize,
     deadline: Instant,
-) -> Vec<SessionMatch> {
+) -> Vec<ChatMatch> {
     let db = data_dir(home).join("opencode.db");
     if !db.is_file() {
         return Vec::new();
@@ -203,22 +204,8 @@ fn run(
     scope: &Scope,
     limit: usize,
     deadline: Instant,
-) -> Option<Vec<SessionMatch>> {
-    let tables: HashSet<String> = query(
-        db,
-        "SELECT name FROM sqlite_master WHERE type = 'table'",
-        deadline,
-    )?
-    .iter()
-    .filter_map(|row| text(row, "name").map(str::to_owned))
-    .collect();
-    let mut sources: Vec<Table> = Vec::new();
-    if tables.contains("session_v2") && tables.contains("session_message") {
-        sources.push(Table::V2);
-    }
-    if tables.contains("session") && tables.contains("part") {
-        sources.push(Table::Legacy);
-    }
+) -> Option<Vec<ChatMatch>> {
+    let sources = sources(db, deadline)?;
 
     // Every session, for a title; those in scope, to walk.
     let mut titles: HashMap<(Table, String), Value> = HashMap::new();
@@ -258,7 +245,7 @@ fn run(
     );
     let test = format!("data LIKE {} ESCAPE '\\'", quote(&pattern));
 
-    let mut out: Vec<(Table, SessionMatch)> = Vec::new();
+    let mut out: Vec<(Table, ChatMatch)> = Vec::new();
     let mut at = 0;
     let mut chunk = CHUNK_FIRST;
     while at < walk.len() && out.len() < limit && Instant::now() < deadline {
@@ -270,7 +257,7 @@ fn run(
             }
             // A sub-agent's session counts as its parent's.
             let id = session.parent.clone().unwrap_or_else(|| session.id.clone());
-            let found = out.iter().position(|(_, m)| m.session_id == id);
+            let found = out.iter().position(|(_, m)| m.id == id);
             let mut kept: Vec<MatchLine> = match found {
                 Some(at) if out[at].1.lines.len() >= LINES_PER_SESSION => continue,
                 Some(at) => std::mem::take(&mut out[at].1.lines),
@@ -297,11 +284,11 @@ fn run(
                 None if kept.is_empty() => {}
                 None => out.push((
                     session.table,
-                    SessionMatch {
-                        harness: SessionHarness::Opencode,
-                        session_id: id,
+                    ChatMatch {
+                        agent: ChatAgent::Opencode,
+                        id,
                         title: String::new(),
-                        at: iso8601(session.updated.max(0.0) as u64),
+                        updated_at: iso8601(session.updated.max(0.0) as u64),
                         file: "opencode.db".to_owned(),
                         lines: kept,
                     },
@@ -365,48 +352,312 @@ fn fetch(
     Some(rows)
 }
 
+/// The session tables `db` has, as far as this reads them.
+fn sources(db: &Path, deadline: Instant) -> Option<Vec<Table>> {
+    let tables: HashSet<String> = query(
+        db,
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+        deadline,
+    )?
+    .iter()
+    .filter_map(|row| text(row, "name").map(str::to_owned))
+    .collect();
+    let mut sources: Vec<Table> = Vec::new();
+    if tables.contains("session_v2") && tables.contains("session_message") {
+        sources.push(Table::V2);
+    }
+    if tables.contains("session") && tables.contains("part") {
+        sources.push(Table::Legacy);
+    }
+    Some(sources)
+}
+
 /// What the rail calls each session: its title, else its first prompt.
 fn titled(
     db: &Path,
-    out: &mut [(Table, SessionMatch)],
+    out: &mut [(Table, ChatMatch)],
     titles: &HashMap<(Table, String), Value>,
     deadline: Instant,
 ) {
     let mut unnamed: Vec<String> = Vec::new();
     for (table, session) in out.iter_mut() {
-        match named(titles.get(&(*table, session.session_id.clone()))) {
+        match named(titles.get(&(*table, session.id.clone()))) {
             Some(title) => session.title = title,
-            None if *table == Table::V2 => unnamed.push(session.session_id.clone()),
+            None if *table == Table::V2 => unnamed.push(session.id.clone()),
             None => {}
         }
     }
-    let mut prompts: HashMap<String, String> = HashMap::new();
-    if !unnamed.is_empty() {
-        let ids: Vec<String> = unnamed.iter().map(|id| quote(id)).collect();
-        let sql = format!(
-            "SELECT sid, data FROM (
-               SELECT session_id AS sid, data,
-                      row_number() OVER (PARTITION BY session_id ORDER BY seq) AS rn
-                 FROM session_message
-                WHERE session_id IN ({}) AND type = 'user')
-              WHERE rn = 1",
-            ids.join(", ")
-        );
-        for row in query(db, &sql, deadline).unwrap_or_default() {
-            if let (Some(sid), Some(data)) = (text(&row, "sid"), text(&row, "data")) {
-                if let Some(prompt) = prompt_text(data) {
-                    prompts.insert(sid.to_owned(), tidy(&prompt));
-                }
-            }
-        }
-    }
+    let prompts = first_prompts(db, &unnamed, deadline);
     for (_, session) in out.iter_mut() {
         if session.title.is_empty() {
             session.title = prompts
-                .get(&session.session_id)
+                .get(&session.id)
                 .filter(|prompt| !prompt.is_empty())
                 .cloned()
                 .unwrap_or_else(|| "OpenCode session".to_owned());
         }
     }
+}
+
+/// The first prompt of each of `ids` (`session_v2` sessions), tidied.
+fn first_prompts(db: &Path, ids: &[String], deadline: Instant) -> HashMap<String, String> {
+    let mut prompts: HashMap<String, String> = HashMap::new();
+    if ids.is_empty() {
+        return prompts;
+    }
+    let ids: Vec<String> = ids.iter().map(|id| quote(id)).collect();
+    let sql = format!(
+        "SELECT sid, data FROM (
+           SELECT session_id AS sid, data,
+                  row_number() OVER (PARTITION BY session_id ORDER BY seq) AS rn
+             FROM session_message
+            WHERE session_id IN ({}) AND type = 'user')
+          WHERE rn = 1",
+        ids.join(", ")
+    );
+    for row in query(db, &sql, deadline).unwrap_or_default() {
+        if let (Some(sid), Some(data)) = (text(&row, "sid"), text(&row, "data")) {
+            if let Some(prompt) = prompt_text(data) {
+                prompts.insert(sid.to_owned(), tidy(&prompt));
+            }
+        }
+    }
+    prompts
+}
+
+// ── list_chats and read_chat ────────────────────────────────────────────────
+
+/// An OpenCode chat run in scope: a session no other one spawned.
+pub struct Chat {
+    table: Table,
+    pub id: String,
+    pub title: String,
+    pub first_prompt: Option<String>,
+    pub created: Option<u64>,
+    pub updated: u64,
+    /// OpenCode's own `time_archived`: Lanework does not archive OpenCode
+    /// chats (FE-104/D11), but OpenCode can.
+    pub archived: bool,
+    pub cwd: String,
+}
+
+/// Every OpenCode chat run in `scope`, newest first.
+pub fn chats(home: &Path, scope: &Scope, deadline: Instant) -> Vec<Chat> {
+    let db = data_dir(home).join("opencode.db");
+    if !db.is_file() {
+        return Vec::new();
+    }
+    let Some(sources) = sources(&db, deadline) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Chat> = Vec::new();
+    for table in sources {
+        let columns = "id, parent_id AS parent, title, time_created AS created, time_updated AS updated, directory";
+        let with_archive = format!("SELECT {columns}, time_archived AS archived FROM {}", table.name());
+        let rows = query(&db, &with_archive, deadline).or_else(|| {
+            query(&db, &format!("SELECT {columns} FROM {}", table.name()), deadline)
+        });
+        for row in rows.unwrap_or_default() {
+            let (Some(id), Some(cwd)) = (text(&row, "id"), text(&row, "directory")) else {
+                continue;
+            };
+            // A sub-agent's session is part of its parent's chat.
+            if text(&row, "parent").is_some() || !scope.contains(cwd) {
+                continue;
+            }
+            let number = |key: &str| row.get(key).and_then(Value::as_f64).filter(|x| *x > 0.0);
+            out.push(Chat {
+                table,
+                id: id.to_owned(),
+                title: named(row.get("title")).unwrap_or_default(),
+                first_prompt: None,
+                created: number("created").map(|x| x as u64),
+                updated: number("updated").map_or(0, |x| x as u64),
+                archived: number("archived").is_some(),
+                cwd: cwd.to_owned(),
+            });
+        }
+    }
+    let v2: Vec<String> = out
+        .iter()
+        .filter(|chat| chat.table == Table::V2)
+        .map(|chat| chat.id.clone())
+        .collect();
+    let mut prompts = first_prompts(&db, &v2, deadline);
+    let legacy: Vec<String> = out
+        .iter()
+        .filter(|chat| chat.table == Table::Legacy)
+        .map(|chat| quote(&chat.id))
+        .collect();
+    if !legacy.is_empty() {
+        let sql = format!(
+            "SELECT sid, text FROM (
+               SELECT p.session_id AS sid, json_extract(p.data, '$.text') AS text,
+                      row_number() OVER (PARTITION BY p.session_id ORDER BY m.time_created, p.time_created) AS rn
+                 FROM part p JOIN message m ON m.id = p.message_id
+                WHERE p.session_id IN ({}) AND json_extract(m.data, '$.role') = 'user'
+                  AND json_extract(p.data, '$.type') = 'text')
+              WHERE rn = 1",
+            legacy.join(", ")
+        );
+        for row in query(&db, &sql, deadline).unwrap_or_default() {
+            if let (Some(sid), Some(said)) = (text(&row, "sid"), text(&row, "text")) {
+                if !js::trim(said).is_empty() {
+                    prompts.insert(sid.to_owned(), tidy(said));
+                }
+            }
+        }
+    }
+    for chat in &mut out {
+        chat.first_prompt = prompts.get(&chat.id).cloned();
+        if chat.title.is_empty() {
+            chat.title = chat
+                .first_prompt
+                .clone()
+                .unwrap_or_else(|| "OpenCode session".to_owned());
+        }
+    }
+    out.sort_by_key(|chat| std::cmp::Reverse(chat.updated));
+    out
+}
+
+/// The prompts the person typed in each of `chats`, by id; a chat missing
+/// was not counted.
+pub fn turns(home: &Path, chats: &[&Chat], deadline: Instant) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let db = data_dir(home).join("opencode.db");
+    for (table, sql) in [
+        (
+            Table::V2,
+            "SELECT session_id AS sid, count(*) AS n FROM session_message
+              WHERE type = 'user' AND session_id IN ({ids}) GROUP BY session_id",
+        ),
+        (
+            Table::Legacy,
+            "SELECT session_id AS sid, count(*) AS n FROM message
+              WHERE json_extract(data, '$.role') = 'user' AND session_id IN ({ids}) GROUP BY session_id",
+        ),
+    ] {
+        let ids: Vec<String> = chats
+            .iter()
+            .filter(|chat| chat.table == table)
+            .map(|chat| quote(&chat.id))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let Some(rows) = query(&db, &sql.replace("{ids}", &ids.join(", ")), deadline) else {
+            continue;
+        };
+        for chat in chats.iter().filter(|chat| chat.table == table) {
+            out.insert(chat.id.clone(), 0);
+        }
+        for row in rows {
+            if let (Some(sid), Some(n)) = (text(&row, "sid"), row.get("n").and_then(Value::as_u64)) {
+                out.insert(sid.to_owned(), n);
+            }
+        }
+    }
+    out
+}
+
+/// One chat's turns, tool calls and tokens, from the database.
+pub fn read(home: &Path, chat: &Chat, deadline: Instant) -> Option<Raw> {
+    let db = data_dir(home).join("opencode.db");
+    let id = quote(&chat.id);
+    let mut raw = Raw::default();
+    let (turns_sql, calls_sql) = match chat.table {
+        Table::V2 => (
+            format!(
+                "SELECT seq * 10000 AS ord, time_created AS at, substr(json_extract(data, '$.text'), 1, 4000) AS text
+                   FROM session_message WHERE session_id = {id} AND type = 'user' ORDER BY seq"
+            ),
+            format!(
+                "SELECT m.seq * 10000 + c.key AS ord, json_extract(c.value, '$.name') AS name,
+                        json_extract(c.value, '$.state.status') AS status,
+                        json_extract(c.value, '$.state.input') AS input,
+                        json_extract(c.value, '$.time.created') AS at,
+                        json_extract(c.value, '$.time.completed') AS done,
+                        json_extract(m.data, '$.model.id') AS model
+                   FROM session_message m, json_each(m.data, '$.content') c
+                  WHERE m.session_id = {id} AND m.type = 'assistant'
+                    AND json_extract(c.value, '$.type') = 'tool'
+                  ORDER BY m.seq, c.key"
+            ),
+        ),
+        Table::Legacy => (
+            format!(
+                "SELECT m.time_created AS ord, m.time_created AS at,
+                        (SELECT substr(json_extract(p.data, '$.text'), 1, 4000) FROM part p
+                          WHERE p.message_id = m.id AND json_extract(p.data, '$.type') = 'text'
+                          ORDER BY p.time_created LIMIT 1) AS text
+                   FROM message m
+                  WHERE m.session_id = {id} AND json_extract(m.data, '$.role') = 'user'
+                  ORDER BY m.time_created"
+            ),
+            format!(
+                "SELECT p.time_created AS ord, json_extract(p.data, '$.tool') AS name,
+                        json_extract(p.data, '$.state.status') AS status,
+                        json_extract(p.data, '$.state.input') AS input,
+                        json_extract(p.data, '$.state.time.start') AS at,
+                        json_extract(p.data, '$.state.time.end') AS done,
+                        json_extract(m.data, '$.modelID') AS model
+                   FROM part p JOIN message m ON m.id = p.message_id
+                  WHERE p.session_id = {id} AND json_extract(p.data, '$.type') = 'tool'
+                  ORDER BY p.time_created"
+            ),
+        ),
+    };
+    let ms = |row: &Value, key: &str| row.get(key).and_then(Value::as_f64).filter(|x| *x > 0.0).map(|x| x as u64);
+    for row in query(&db, &turns_sql, deadline)? {
+        let said = text(&row, "text").map(js::trim).unwrap_or_default();
+        raw.turns.push(RawTurn {
+            order: ms(&row, "ord").unwrap_or(0),
+            at: ms(&row, "at"),
+            prompt: if said.is_empty() { "(no text)".to_owned() } else { tidy(said) },
+        });
+    }
+    for row in query(&db, &calls_sql, deadline)? {
+        if let Some(model) = text(&row, "model") {
+            raw.model = Some(model.to_owned());
+        }
+        let input = match row.get("input") {
+            Some(Value::String(json)) => serde_json::from_str(json).unwrap_or(Value::String(json.clone())),
+            other => other.cloned().unwrap_or(Value::Null),
+        };
+        raw.calls.push(RawCall {
+            order: ms(&row, "ord").unwrap_or(0),
+            name: text(&row, "name").unwrap_or("tool").to_owned(),
+            input,
+            at: ms(&row, "at"),
+            done: ms(&row, "done"),
+            error: text(&row, "status").map(|status| status == "error"),
+        });
+    }
+    let sql = format!(
+        "SELECT tokens_input AS input, tokens_output AS output, tokens_cache_read AS cache_read,
+                tokens_cache_write AS cache_write, tokens_reasoning AS reasoning, model
+           FROM {} WHERE id = {id}",
+        chat.table.name()
+    );
+    if let Some(row) = query(&db, &sql, deadline).and_then(|rows| rows.into_iter().next()) {
+        let n = |key: &str| row.get(key).and_then(Value::as_f64).map_or(0, |x| x.max(0.0) as u64);
+        raw.tokens = Some(ChatTokens {
+            input: n("input"),
+            output: n("output"),
+            cache_read: n("cache_read"),
+            cache_write: n("cache_write"),
+            reasoning: n("reasoning"),
+        });
+        if raw.model.is_none() {
+            raw.model = match row.get("model") {
+                Some(Value::String(model)) => serde_json::from_str::<Value>(model)
+                    .ok()
+                    .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| Some(model.clone()).filter(|m| !m.starts_with('{'))),
+                _ => None,
+            };
+        }
+    }
+    Some(raw)
 }

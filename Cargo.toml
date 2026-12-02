@@ -32,6 +32,11 @@ grep-searcher = "0.1"
 grep-regex = "0.1"
 grep-matcher = "0.1"
 
+# Codex compresses the rollouts it archived (`archived_sessions/*.jsonl.zst`):
+# list_chats and read_chat read them through this pure-Rust zstd decoder.
+# No checksum check (`hash`): a damaged file reads as far as it goes.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+
 # find_files: neo_frizbee, the matcher fff-search uses, with fff's path
 # ranking on top (src/engine/find.rs). `match_end_col` tells whether a match
 # landed in the file name. No dependencies of its own.

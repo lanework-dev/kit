@@ -8,6 +8,26 @@ The kit contract (`contract/kit.json`) has its own semantic version, given in ea
 
 ## [Unreleased]
 
+Kit contract: **2.0.0** (breaking: `search_sessions` is removed; the `chats` tools and the `disabled` error code are new).
+
+### Added
+
+- `lwk chats`, the chat tools (BE-03). A chat is one conversation with Claude Code, Codex or OpenCode; only those run in the working folder or inside it are reached. Everything is in [`contract/chats.md`](contract/chats.md).
+  - `lwk chats ls` (`list_chats`): chats newest first, filtered by `--agent`, `--since` / `--until` (a date, an ISO time, or `7d`-style), `--match` on the title or first prompt, and `--archived`. Each comes with its turn count.
+  - `lwk chats show ID` (`read_chat`): one chat summed up. Its turns, each tool call with the turn it answered, a one-line input, its duration and whether it failed, and the token totals. Never a tool's output; 100 tool calls by default, 200 at most.
+  - `lwk chats archive` / `lwk chats restore` (`archive_chats`, `restore_chats`): by ids or by the `ls` filters. A dry run first, which answers the list and a `confirm` token; the second call with that token (or `--yes` on the command line) acts on exactly that list. They act only through the Lanework app, with Chat management turned on there (off by default), so the app's chat list follows. Without the app, with an app too old, or with the switch off, they refuse and say what to do. `lwk mcp` lists them only while the app allows them. OpenCode chats are skipped; nothing is ever deleted.
+- Archived chats are read: Lanework's Claude archive (`archived_sessions/` in the Claude config folder) and Codex's own (`$CODEX_HOME/archived_sessions/`, `.jsonl.zst` included, through the pure-Rust `ruzstd` decoder).
+- Error code `disabled`: the app's switch for an action is off.
+
+### Changed
+
+- `lwk mcp` names the chat tools in its instructions to agents, and says to show archive/restore's dry run to the user before confirming.
+- An app that answers "Unknown method" for a tool lwk knows (it is older than this lwk) no longer fails the call: the tool runs in-process.
+
+### Removed
+
+- `search_sessions` and `lwk sessions`, with no alias. Use `search_chats` and `lwk chats grep`, which answer each chat as `{agent, id, title, updatedAt, file, lines}` (was `{harness, sessionId, title, at, file, lines}`); the MCP answer is `{"chats": [...]}` (was `{"sessions": [...]}`).
+
 ## [0.3.0] - 2026-11-19
 
 Kit contract: **1.2.0**, unchanged (no input or answer changed shape; only the `find_files` description now mentions hidden files).

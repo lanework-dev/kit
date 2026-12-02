@@ -1,9 +1,9 @@
 # `lwk serve`: protocol
 
-Version: the contract's (`contract/kit.json`, 1.2.0). `lwk serve` is the kit
+Version: the contract's (`contract/kit.json`, 2.0.0). `lwk serve` is the kit
 socket's wire (`electron/main/kit-socket.ts` in the Lanework app) over
 stdin and stdout, so a client that speaks to `kit.sock` speaks to it with
-no change in the five tools' params or answers.
+no change in the tools' params or answers.
 
 ## Transport
 
@@ -53,15 +53,18 @@ no change in the five tools' params or answers.
 | `aborted`     | the caller went away                                         |
 | `cancelled`   | the call was cancelled by a `cancel` request                 |
 | `busy`        | too many calls at once                                       |
+| `disabled`    | the app's switch for this is off (Chat management)           |
 | `internal`    | anything else                                                |
 
 `cancelled` is new in contract 1.1.0 and only `lwk serve` sends it.
+`disabled` is new in 2.0.0 and only the app sends it (`contract/chats.md`).
 
 ## Tool methods
 
-`find_files`, `search_text`, `search_structural`, `list_files` and
-`search_sessions`. Params and results are the tools' (`inputSchema` in
-`contract/kit.json`), plus what the app supplies on `kit.sock`:
+`find_files`, `search_text`, `search_structural`, `list_files`,
+`search_chats`, `list_chats` and `read_chat`. Params and results are the
+tools' (`inputSchema` in `contract/kit.json`; the chat tools are in
+[chats.md](chats.md)), plus what the app supplies on `kit.sock`:
 
 - `cwd` (required, absolute): the folder a tool runs in when it names none.
   Missing or relative is `invalid`.
@@ -71,7 +74,13 @@ no change in the five tools' params or answers.
   the narrowest roots it means. A folder outside `roots` is `scope`.
 
 `cwd` and `roots` are not part of the tool's own params. `find_files`
-takes `git` (boolean, default false).
+takes `git` (boolean, default false). For the chat tools the scope is the
+chats run in those folders.
+
+`search_sessions` is gone in 2.0.0 (`search_chats` is its new name, and
+answers each chat as `{agent, id, title, updatedAt, file, lines}`). Asked
+for it, or for `archive_chats` / `restore_chats`, which act only through
+the app, `lwk serve` answers `invalid`.
 
 Since 1.2.0 every tool takes `path` for the folder it runs in, and
 `folder` as its older name (both given and different is `invalid`).
@@ -127,7 +136,7 @@ A search that finds files, with the cwd and a narrower root:
 
 ```
 → {"id": 1, "method": "hello"}
-← {"id": 1, "result": {"lwk": "0.1.0", "contract": "1.2.0", "pid": 4242}}
+← {"id": 1, "result": {"lwk": "0.4.0", "contract": "2.0.0", "pid": 4242}}
 → {"id": 2, "method": "find_files", "params": {"query": "kit sock", "limit": 2, "git": true, "cwd": "/work/app", "roots": ["/work/app"]}}
 ← {"id": 2, "result": [{"path": "src/socket.rs", "score": 412, "ranges": [[4, 8]]}, {"path": "contract/serve.md", "score": 190}]}
 ```

@@ -416,12 +416,12 @@ fi
 if [[ -n "$REAL_SESSIONS" ]]; then
   job "sessions" "Past chats" "$SESSIONS_CWD" sessions \
     "query \`$SESSIONS_QUERY\` over $SESSIONS_DESC, from \`$(basename "$SESSIONS_CWD")\`; one run, no warm-up" single "" -- \
-    lwk "$SESS_ENV $Q sessions $SESSIONS_QUERY" \
+    lwk "$SESS_ENV $Q chats grep $SESSIONS_QUERY" \
     grep-r "grep -rniF $SESSIONS_QUERY \"$HOME/.claude/projects\" \"$HOME/.codex/sessions\""
 else
   job "sessions" "Past chats" "$SESSIONS_CWD" sessions \
     "query \`$SESSIONS_QUERY\` over $SESSIONS_DESC" adaptive "" -- \
-    lwk "$SESS_ENV $Q sessions $SESSIONS_QUERY" \
+    lwk "$SESS_ENV $Q chats grep $SESSIONS_QUERY" \
     grep-r "grep -rniF $SESSIONS_QUERY \"$SESSIONS_HOME/.claude/projects\" \"$SESSIONS_HOME/.codex/sessions\""
 fi
 

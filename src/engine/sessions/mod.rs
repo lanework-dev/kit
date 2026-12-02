@@ -1,17 +1,36 @@
-//! `search_sessions`: the Claude Code, Codex and OpenCode transcripts under
-//! `options.home` that said `query`, newest first (`electron/main/transcripts/search.ts`
-//! in Rust; the app's search and this one rank and answer alike).
+//! The chat tools' readers: the Claude Code, Codex and OpenCode chats under
+//! `scope.home`, as the agents' own CLIs keep them. Read-only: the CLIs'
+//! files are only ever opened to read.
 //!
-//! - Claude Code: `<claude dir>/projects/<folder>/<id>.jsonl` ([`claude`]).
-//! - Codex: `<codex home>/sessions/YYYY/MM/DD/rollout-….jsonl` ([`codex`]).
+//! - `search_chats` ([`search_chats`], here): the chats that said `query`,
+//!   newest first (`electron/main/transcripts/search.ts` in Rust; the app's
+//!   search and this one rank and answer alike). Active chats only.
+//! - `list_chats` ([`list::list_chats`]): chats by agent, date, title or
+//!   first prompt, active or archived.
+//! - `read_chat` ([`read::read_chat`]): one chat's turns, tool calls with
+//!   their durations, and tokens; never a tool's output.
+//!
+//! Where each agent keeps them:
+//!
+//! - Claude Code: `<claude dir>/projects/<folder>/<id>.jsonl`, and those
+//!   Lanework archived in `<claude dir>/archived_sessions/<folder>/`
+//!   ([`claude`]).
+//! - Codex: `<codex home>/sessions/YYYY/MM/DD/rollout-….jsonl`, and its own
+//!   archive `<codex home>/archived_sessions/` (zstd-compressed once it
+//!   has kept them a while) ([`codex`]).
 //! - OpenCode: its `opencode.db`, both schemas ([`opencode`]).
+//!
+//! Only chats run in one of the scope's folders or inside one are ever
+//! listed, read or searched (D4).
+//!
+//! What follows is the search's own rules.
 //!
 //! Only what was said is matched: prompts, answers, tool calls and their
 //! output. A line that matched only on its metadata (a path, an id, the
 //! system prompt) is not a match ([`snippet`]).
 //!
 //! The query is a literal phrase, matched without regard to case. Only
-//! sessions run in one of `options.folders` or in a folder inside one are
+//! chats run in one of `scope.folders` or in a folder inside one are
 //! searched: where the app takes the folders as they are, the contract
 //! takes "the folder or inside it".
 //!
@@ -24,17 +43,19 @@ mod claude;
 mod codex;
 mod js;
 mod jsonl;
+pub mod list;
 mod opencode;
 mod prompt;
+pub mod read;
 mod scan;
 mod snippet;
 #[cfg(test)]
 mod tests;
-mod util;
+pub mod util;
 
-use super::types::{KitError, SessionHarness, SessionMatch, SessionOptions, SEARCH_SESSIONS_LIMIT};
+use super::types::{ChatAgent, ChatMatch, ChatScope, KitError, SEARCH_CHATS_LIMIT};
 use js::Finder;
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -56,15 +77,15 @@ enum Kind {
 }
 
 impl Kind {
-    fn harness(self) -> SessionHarness {
+    fn agent(self) -> ChatAgent {
         match self {
-            Kind::Claude => SessionHarness::Claude,
-            Kind::Codex => SessionHarness::Codex,
+            Kind::Claude => ChatAgent::Claude,
+            Kind::Codex => ChatAgent::Codex,
         }
     }
 }
 
-/// One transcript file that may be searched.
+/// One transcript file that may be searched, listed or read.
 struct Candidate {
     kind: Kind,
     path: PathBuf,
@@ -72,6 +93,15 @@ struct Candidate {
     size: u64,
     /// A Codex rollout's `session_meta` payload, read when it was picked.
     meta: Option<jsonl::Line>,
+    /// It is in the agent's archive, not among its live chats.
+    archived: bool,
+}
+
+impl Candidate {
+    /// Its last write, in ms since 1970.
+    fn mtime_ms(&self) -> u64 {
+        (self.mtime_ns / 1_000_000) as u64
+    }
 }
 
 /// `path` as a candidate; `None` when it is not a readable file.
@@ -88,6 +118,7 @@ fn candidate(kind: Kind, path: PathBuf, meta: Option<jsonl::Line>) -> Option<Can
         mtime_ns,
         size: info.len(),
         meta,
+        archived: false,
     })
 }
 
@@ -96,6 +127,13 @@ struct Described {
     session_id: String,
     title: String,
     cwd: Option<String>,
+    /// When the chat began, ISO 8601, when the transcript says.
+    created: Option<String>,
+    /// The first prompt somebody typed, tidied.
+    first_prompt: Option<String>,
+    /// A Codex thread a conversation spawned: part of `session_id`'s chat,
+    /// not a chat of its own.
+    spawned: bool,
 }
 
 /// Whether `text` is a UUID: the only shape of a Claude or Codex session id.
@@ -146,21 +184,22 @@ impl Scope {
     }
 }
 
-/// The sessions that said `query`, newest first.
-pub fn search_sessions(
+/// The chats that said `query`, newest first, `limit` at most.
+pub fn search_chats(
     query: &str,
-    options: &SessionOptions,
-) -> Result<Vec<SessionMatch>, KitError> {
+    chats: &ChatScope,
+    limit: usize,
+) -> Result<Vec<ChatMatch>, KitError> {
     if js::trim(query).is_empty() {
         return Ok(Vec::new());
     }
-    let limit = options.limit.clamp(1, SEARCH_SESSIONS_LIMIT.max);
-    let scope = Scope::new(&options.folders);
+    let limit = limit.clamp(1, SEARCH_CHATS_LIMIT.max);
+    let scope = Scope::new(&chats.folders);
     if scope.folders.is_empty() {
         return Ok(Vec::new());
     }
     let finder = Finder::new(query);
-    let home = options.home.as_path();
+    let home = chats.home.as_path();
     let deadline = Instant::now() + TIMEOUT;
 
     let mut found = Found::default();
@@ -176,7 +215,7 @@ pub fn search_sessions(
         // Newest first; a stable sort, so equal times keep Claude first.
         candidates.sort_by_key(|c| std::cmp::Reverse(c.mtime_ns));
 
-        let names: OnceCell<HashMap<String, String>> = OnceCell::new();
+        let names: OnceLock<HashMap<String, String>> = OnceLock::new();
         let mut budget = FIRST_BATCH_BYTES;
         let mut at = 0;
         while at < candidates.len() && found.len() < limit {
@@ -214,7 +253,7 @@ pub fn search_sessions(
 
     let mut out = found.sessions;
     // ISO 8601 strings of one shape sort as the times do; the sort is stable.
-    out.sort_by(|a, b| b.at.cmp(&a.at));
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     out.truncate(limit);
     if timed_out && out.is_empty() {
         return Err(KitError::timeout());
@@ -222,12 +261,11 @@ pub fn search_sessions(
     Ok(out)
 }
 
-/// The sessions found so far, one per harness and id.
+/// The chats found so far, one per agent and id.
 #[derive(Default)]
 struct Found {
-    sessions: Vec<SessionMatch>,
-    /// By harness (its `Kind` as a byte: `SessionHarness` is not `Hash`) and id.
-    index: HashMap<(u8, String), usize>,
+    sessions: Vec<ChatMatch>,
+    index: HashMap<(ChatAgent, String), usize>,
 }
 
 impl Found {
@@ -235,8 +273,8 @@ impl Found {
         self.sessions.len()
     }
 
-    fn keep(&mut self, session: SessionMatch) {
-        let key = (harness_key(session.harness), session.session_id.clone());
+    fn keep(&mut self, session: ChatMatch) {
+        let key = (session.agent, session.id.clone());
         let Some(&at) = self.index.get(&key) else {
             self.index.insert(key, self.sessions.len());
             self.sessions.push(session);
@@ -249,36 +287,42 @@ impl Found {
                 had.lines.push(line);
             }
         }
-        if session.at > had.at {
-            had.at = session.at;
+        if session.updated_at > had.updated_at {
+            had.updated_at = session.updated_at;
         }
     }
 }
 
-/// A key for a harness, which is `Eq` but not `Hash`.
-fn harness_key(harness: SessionHarness) -> u8 {
-    match harness {
-        SessionHarness::Claude => 0,
-        SessionHarness::Codex => 1,
-        SessionHarness::Opencode => 2,
-    }
-}
-
-/// A transcript file with matches, as a session; `None` if it is not one,
-/// or not run in scope.
+/// A transcript file with matches, as a chat; `None` if it is not one, or
+/// not run in scope.
 fn describe(
     file: &Candidate,
     matched: Vec<super::types::MatchLine>,
     home: &Path,
     scope: &Scope,
-    names: &OnceCell<HashMap<String, String>>,
-) -> Option<SessionMatch> {
-    let (value, root) = match file.kind {
-        Kind::Claude => (claude::described(file)?, claude::dir(home)),
-        Kind::Codex => (
-            codex::described(file, names.get_or_init(|| codex::index(home)))?,
-            codex::dir(home),
-        ),
+    names: &OnceLock<HashMap<String, String>>,
+) -> Option<ChatMatch> {
+    let value = described_in_scope(file, home, scope, names)?;
+    Some(ChatMatch {
+        agent: file.kind.agent(),
+        id: value.session_id,
+        title: value.title,
+        updated_at: util::iso8601(file.mtime_ms()),
+        file: relative_file(file, home)?,
+        lines: matched,
+    })
+}
+
+/// What a transcript is, when it was run in scope.
+fn described_in_scope(
+    file: &Candidate,
+    home: &Path,
+    scope: &Scope,
+    names: &OnceLock<HashMap<String, String>>,
+) -> Option<Described> {
+    let value = match file.kind {
+        Kind::Claude => claude::described(file)?,
+        Kind::Codex => codex::described(file, names.get_or_init(|| codex::index(home)))?,
     };
     // NOTE: Claude's folder name is lossy (`a_b` and `a-b` both become
     // `a-b`), so the transcript's own `cwd` has the last word. A transcript
@@ -294,20 +338,21 @@ fn describe(
                     .is_some_and(|dir| claude::is_exact(&dir.to_string_lossy(), scope))
         }
     };
-    if !in_scope {
-        return None;
-    }
+    in_scope.then_some(value)
+}
+
+/// `file`'s path relative to its agent's own folder, `/`-separated.
+fn relative_file(file: &Candidate, home: &Path) -> Option<String> {
+    let root = match file.kind {
+        Kind::Claude => claude::dir(home),
+        Kind::Codex => codex::dir(home),
+    };
     let relative = file.path.strip_prefix(&root).ok()?;
-    Some(SessionMatch {
-        harness: file.kind.harness(),
-        session_id: value.session_id,
-        title: value.title,
-        at: util::iso8601((file.mtime_ns / 1_000_000) as u64),
-        file: relative
+    Some(
+        relative
             .components()
             .map(|part| part.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/"),
-        lines: matched,
-    })
+    )
 }
