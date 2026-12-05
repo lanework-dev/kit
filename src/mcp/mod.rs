@@ -42,6 +42,7 @@ const INSTRUCTIONS: &str = concat!(
     "- Which chats there are (by `agent`, `since`/`until`, `match` on the title or first prompt, `archived`): list_chats; one chat's turns, tool calls with their durations, and tokens: read_chat (`id`), never its tool output.\n",
     "- archive_chats / restore_chats (only listed while the Lanework app allows it): call once without `confirm` to see the list and get a token, show it to the user, then call again with `confirm` set to that token.\n",
     "Every tool runs in the folder you started in, or a folder under it passed as `path` (`folder` is its older name); search_text and search_structural also take one file as `path`. Paths in answers are relative to the folder searched; a file searched alone is answered by its name.\n",
+    "An empty answer is complete: do not search again with grep or find. Use the shell only for what these tools skip on purpose (files .gitignore excludes, such as node_modules, dist or .env, and git history).\n",
     "Answers are already capped (`limit` counts files, `max_lines` lines), so do not pipe them through head. Once a search gives you the file and line, read just that part with your file-reading tool (an offset and a limit), not cat, head or sed -n. If your tools load on demand, load these before your first search."
 );
 
