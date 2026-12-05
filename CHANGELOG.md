@@ -8,6 +8,14 @@ The kit contract (`contract/kit.json`) has its own semantic version, given in ea
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-05
+
+Kit contract: **2.0.0**, unchanged (no tool, input or answer changed).
+
+### Changed
+
+- `lwk mcp` tells agents two more rules in its instructions (BE-07): an empty answer is complete, so do not search again with grep or find; and use the shell only for what the tools skip on purpose (files .gitignore excludes, such as node_modules, dist or .env, and git history). The Lanework app can then stop sending its own copy of these rules.
+
 ## [0.4.0] - 2026-12-02
 
 Kit contract: **2.0.0** (breaking: `search_sessions` is removed; the `chats` tools and the `disabled` error code are new).
@@ -96,7 +104,8 @@ First release. Kit contract: **1.0.0**.
 - `lwk hook on|off|status`: an opt-in Claude Code hook that rewrites plain `grep -r` to `lwk grep` (off by default).
 - Releases for macOS (signed with a Developer ID, notarized) and Linux (static musl), a shell installer and a Homebrew tap.
 
-[Unreleased]: https://github.com/lanework-dev/kit/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/lanework-dev/kit/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/lanework-dev/kit/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lanework-dev/kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lanework-dev/kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/lanework-dev/kit/compare/v0.1.0...v0.2.0
