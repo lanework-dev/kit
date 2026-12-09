@@ -25,11 +25,12 @@ pub enum Tool {
     ReadChat,
     ArchiveChats,
     RestoreChats,
+    ReadImage,
 }
 
 impl Tool {
     /// Every tool, in the order `tools/list` advertises them.
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 10] = [
         Tool::FindFiles,
         Tool::SearchText,
         Tool::SearchStructural,
@@ -39,6 +40,7 @@ impl Tool {
         Tool::ReadChat,
         Tool::ArchiveChats,
         Tool::RestoreChats,
+        Tool::ReadImage,
     ];
 
     pub fn name(self) -> &'static str {
@@ -52,6 +54,7 @@ impl Tool {
             Tool::ReadChat => "read_chat",
             Tool::ArchiveChats => "archive_chats",
             Tool::RestoreChats => "restore_chats",
+            Tool::ReadImage => "read_image",
         }
     }
 
@@ -76,6 +79,7 @@ impl Tool {
             Tool::ListChats => LIST_CHATS_LIMIT,
             Tool::ReadChat => READ_CHAT_LIMIT,
             Tool::ArchiveChats | Tool::RestoreChats => MANAGE_CHATS_LIMIT,
+            Tool::ReadImage => READ_IMAGE_MAX_EDGE,
         }
     }
 }
@@ -101,6 +105,8 @@ pub const LIST_CHATS_LIMIT: Limit = Limit { default: 50, max: 200 };
 pub const READ_CHAT_LIMIT: Limit = Limit { default: 100, max: 200 };
 /// archive_chats / restore_chats: chats one call may act on.
 pub const MANAGE_CHATS_LIMIT: Limit = Limit { default: 50, max: 100 };
+/// read_image: `max_edge`, the longest side of the picture answered, in px.
+pub const READ_IMAGE_MAX_EDGE: Limit = Limit { default: 1_024, max: 4_096 };
 /// The most `ids` archive_chats and restore_chats take.
 pub const CHAT_IDS_MAX: usize = 100;
 

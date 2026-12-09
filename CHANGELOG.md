@@ -8,6 +8,17 @@ The kit contract (`contract/kit.json`) has its own semantic version, given in ea
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+Kit contract: **2.1.0** (a new tool, `read_image`; nothing existing changed).
+
+### Added
+
+- `read_image` (MCP) and `lwk image PATH` (CLI): a PNG or JPEG shrunk for an agent to look at. A screenshot costs about `width * height / 750` tokens; this scales it so its longest side is at most 1024 px (`max_edge` / `--max-edge`, up to 4096, never enlarged) and encodes it again as JPEG (quality 80) or PNG, whichever is smaller (PNG when it has transparency). The MCP tool answers an image block and a line with the original and new width, height and bytes; the command writes the copy to `--out FILE` or a new temp file and prints its path and that line. The original is never written (`--out` naming it is refused). Files over 25 MB, pictures over 8192 x 8192 and other formats are `invalid`; the path follows the other tools' scope rules.
+- `lwk mcp` tells agents to prefer `read_image` to reading a screenshot's file.
+- `lwk serve` answers `read_image` too (`data` in base64). The Lanework app's kit socket has no such tool, so it is always answered in-process.
+- Pure-Rust `image` (png and jpeg codecs only) and `base64` are new dependencies.
+
 ## [0.4.1] - 2026-12-05
 
 Kit contract: **2.0.0**, unchanged (no tool, input or answer changed).

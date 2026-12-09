@@ -40,6 +40,7 @@ const INSTRUCTIONS: &str = concat!(
     "- The files under a folder: list_files, not ls -R or `find . -type f`.\n",
     "- What an earlier Claude Code, Codex or OpenCode chat in this project said or did: search_chats (`query`), not grep over ~/.claude or ~/.codex.\n",
     "- Which chats there are (by `agent`, `since`/`until`, `match` on the title or first prompt, `archived`): list_chats; one chat's turns, tool calls with their durations, and tokens: read_chat (`id`), never its tool output.\n",
+    "- A screenshot or other PNG/JPEG you need to look at: read_image (`path`, optional `max_edge`, 1024 px by default), not Read on the file. It answers the picture scaled down and re-encoded, at a quarter of the tokens of a 2000 px screenshot, with a line giving the original and new sizes; the file is never changed. Read the original only when you need pixel-exact detail.\n",
     "- archive_chats / restore_chats (only listed while the Lanework app allows it): call once without `confirm` to see the list and get a token, show it to the user, then call again with `confirm` set to that token.\n",
     "Every tool runs in the folder you started in, or a folder under it passed as `path` (`folder` is its older name); search_text and search_structural also take one file as `path`. Paths in answers are relative to the folder searched; a file searched alone is answered by its name.\n",
     "An empty answer is complete: do not search again with grep or find. Use the shell only for what these tools skip on purpose (files .gitignore excludes, such as node_modules, dist or .env, and git history).\n",
@@ -205,6 +206,7 @@ impl Session {
             return Err(Rpc::new(INVALID_PARAMS, format!("unknown tool {shown}")));
         };
         Ok(match self.run_tool(name, params.get("arguments")) {
+            Ok((result, _)) if name == "read_image" => picture(&result),
             Ok((result, note)) => text(&answer_of(name, result, note), false),
             Err(failure) => {
                 if failure.code == engine::types::KitErrorCode::Internal {
@@ -278,6 +280,18 @@ fn answer_of(name: &str, result: Value, note: Option<String>) -> Value {
         object.insert("note".into(), Value::String(note));
     }
     answer
+}
+
+/// read_image's answer as MCP content: the picture as an image block, and
+/// a line with the sizes before and after.
+fn picture(result: &Value) -> Value {
+    let field = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or("");
+    json!({
+        "content": [
+            { "type": "image", "data": field("data"), "mimeType": field("mimeType") },
+            { "type": "text", "text": field("summary") },
+        ],
+    })
 }
 
 fn text(value: &Value, is_error: bool) -> Value {
@@ -359,13 +373,25 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_answered_as_an_image_block_and_a_line() {
+        let result = json!({ "mimeType": "image/jpeg", "data": "QUJD", "summary": "original 2x2, 9 bytes -> 1x1, 4 bytes (jpeg)" });
+        assert_eq!(
+            picture(&result),
+            json!({ "content": [
+                { "type": "image", "data": "QUJD", "mimeType": "image/jpeg" },
+                { "type": "text", "text": "original 2x2, 9 bytes -> 1x1, 4 bytes (jpeg)" },
+            ] })
+        );
+    }
+
+    #[test]
     fn every_tool_takes_path_and_folder() {
         let session = Session::new();
         let names: Vec<&str> = session.tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(
             names,
             ["find_files", "search_text", "search_structural", "list_files", "search_chats",
-             "list_chats", "read_chat", "archive_chats", "restore_chats"]
+             "list_chats", "read_chat", "archive_chats", "restore_chats", "read_image"]
         );
         assert!(!names.contains(&"search_sessions"));
         for tool in &session.tools {

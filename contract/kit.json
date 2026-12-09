@@ -1,5 +1,5 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "source": "packages/protocol/src/tools/kit.ts (KIT_TOOLS, KIT_TOOL_LIMITS, STRUCTURAL_LANGS)",
   "structuralLangs": [
     "ts",
@@ -61,6 +61,10 @@
     "restore_chats": {
       "default": 50,
       "max": 100
+    },
+    "read_image": {
+      "default": 1024,
+      "max": 4096
     }
   },
   "maxLines": {
@@ -565,6 +569,44 @@
         "done": {
           "type": "object",
           "description": "`{action, dryRun: false, done: [{agent, id}], failed: [{agent, id, message}], skipped}`"
+        }
+      }
+    },
+    {
+      "name": "read_image",
+      "description": "A PNG or JPEG file shrunk for you to look at: its longest side cut to `max_edge` px (1024 by default; a smaller picture is never enlarged) and encoded again as JPEG or PNG, whichever is smaller. Use it for a screenshot instead of reading the file: the picture costs about width x height / 750 tokens, and a 2880 px screenshot costs 4 times what its 1024 px copy does. Answers the picture and one line with the original and new sizes in pixels and bytes. The file is only read, never changed.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The picture, a path in the project's folders (absolute, or relative to the working directory). A folder is invalid"
+          },
+          "folder": {
+            "type": "string",
+            "description": "The older name of `path`, still taken; pass one of the two (both, if different, is invalid)"
+          },
+          "max_edge": {
+            "type": "integer",
+            "description": "Longest side of the copy in pixels; default 1024",
+            "minimum": 1,
+            "maximum": 4096
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "limits": {
+        "default": 1024,
+        "max": 4096
+      },
+      "answer": {
+        "image": {
+          "type": "object",
+          "description": "`{mimeType, data, width, height, bytes, originalWidth, originalHeight, originalBytes, summary}`: `data` is the picture in base64 (an MCP server answers it as an image block, with `summary` as text)"
         }
       }
     }

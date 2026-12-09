@@ -14,12 +14,15 @@
 //! - archive_chats and restore_chats act only through the Lanework app
 //!   (`crate::manage`); here they are refused. [`manage_request`] checks
 //!   their params for it.
+//! - read_image is answered in-process only (the app has no such tool): the
+//!   picture shrunk, as base64 beside its sizes (`image.rs`).
 //! - Every failure is a [`KitError`] with a code.
 
 pub mod cache;
 pub mod files;
 pub mod find;
 pub mod git;
+pub mod image;
 pub mod scope;
 pub mod sessions;
 pub mod structural;
@@ -67,7 +70,11 @@ pub fn run_noted(tool: &str, params: &Value, ctx: &Context) -> Result<Answered, 
     };
     let raw = object_of(params)?;
     let path = path_of(raw)?;
-    let limit = limit_of(raw.get("limit"), tool.limits())?;
+    // read_image has no `limit`: its `max_edge` is checked in its arm.
+    let limit = match tool {
+        Tool::ReadImage => 0,
+        _ => limit_of(raw.get("limit"), tool.limits())?,
+    };
     let plain = |result| Ok(Answered { result, note: None });
     match tool {
         Tool::FindFiles => {
@@ -125,6 +132,23 @@ pub fn run_noted(tool: &str, params: &Value, ctx: &Context) -> Result<Answered, 
             let agent = agent_of(raw.get("agent"))?;
             let chats = chat_scope(tool, path, ctx)?;
             plain(to_value(sessions::read::read_chat(&id, agent, &chats, limit)?)?)
+        }
+        Tool::ReadImage => {
+            let max_edge = whole_of(raw.get("max_edge"), "max_edge", tool.limits())?;
+            let Some(path) = path else {
+                return Err(KitError::invalid("path must be a string."));
+            };
+            let target = scope::resolve_target(Some(path), &ctx.cwd, &ctx.roots).map_err(|mut error| {
+                error.message = error.message.replace("That folder does not exist", "That file does not exist");
+                error
+            })?;
+            match target {
+                Target::File { file, .. } => plain(image::read_image(&file, max_edge)?),
+                Target::Folder(found) => Err(KitError::invalid(format!(
+                    "read_image reads a picture, and {} is a folder.",
+                    found.display()
+                ))),
+            }
         }
         Tool::ArchiveChats | Tool::RestoreChats => Err(KitError::invalid(format!(
             "{} acts through the Lanework app: call it from lwk mcp or lwk chats, not here.",
@@ -292,6 +316,10 @@ pub fn fix_ahead(tool: &str, params: &mut Map<String, Value>, cwd: &Path) -> Opt
 /// a file, or passes `max_lines`, or `globs` to search_structural, or both
 /// `path` and `folder`. The caller then runs it in-process.
 pub fn for_socket(tool: &str, params: &Map<String, Value>, cwd: &Path) -> Option<Map<String, Value>> {
+    // The app has no read_image.
+    if tool == Tool::ReadImage.name() {
+        return None;
+    }
     if !absent(params.get("max_lines")) {
         return None;
     }

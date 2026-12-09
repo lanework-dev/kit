@@ -62,7 +62,7 @@ no change in the tools' params or answers.
 ## Tool methods
 
 `find_files`, `search_text`, `search_structural`, `list_files`,
-`search_chats`, `list_chats` and `read_chat`. Params and results are the
+`search_chats`, `list_chats`, `read_chat` and `read_image` (new in 2.1.0). Params and results are the
 tools' (`inputSchema` in `contract/kit.json`; the chat tools are in
 [chats.md](chats.md)), plus what the app supplies on `kit.sock`:
 
@@ -89,6 +89,12 @@ is searched alone and answered under its file name; the other tools answer
 `invalid` for a file. Both take `max_lines` (1 to 2000, default 2000), the
 matching lines answered over all files, and `search_structural` takes
 `globs` as `search_text` does. `limit` still counts files.
+
+`read_image` takes `path` (a PNG or JPEG in scope, required) and `max_edge`
+(1 to 4096, default 1024), and answers `{mimeType, data, width, height,
+bytes, originalWidth, originalHeight, originalBytes, summary}`: the picture
+scaled down and encoded again, `data` in base64. It is answered here only,
+never by the app, and never writes the file it reads.
 
 ## Control methods
 

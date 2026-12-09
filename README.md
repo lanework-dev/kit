@@ -45,6 +45,7 @@ lwk find QUERY [FOLDER]        Fuzzy-find files by path, best first
 lwk grep QUERY [PATH]          Search file contents (a literal unless -E)
 lwk sg PATTERN [PATH]          Search code by syntax (ast-grep pattern)
 lwk ls [FOLDER]                List the files rg would search
+lwk image PATH                 Shrink a screenshot (longest side 1024 px) for an agent to look at
 lwk chats grep PHRASE [FOLDER] Search what was said in past Claude Code, Codex and OpenCode chats
 lwk chats ls [FOLDER]          List chats by agent, date, title or first prompt, archived
 lwk chats show ID [FOLDER]     Sum up one chat: turns, tool calls and their durations, tokens
@@ -56,12 +57,34 @@ lwk serve [--idle-exit SECS]   Answer kit calls as JSON lines on stdin/stdout
 lwk COMMAND [ARGS...]          Run any other command unchanged
 ```
 
-Options: `--json`, `--limit N`, `--max-lines N`, `--git`, `-E/--regex`,
+Options: `--max-edge N`, `--out FILE` (`lwk image`), `--json`, `--limit N`, `--max-lines N`, `--git`, `-E/--regex`,
 `-F/--fixed-strings`, `-i/--ignore-case`, `-s/--case-sensitive`,
 `-g/--glob GLOB`, `--lang LANG` (`lwk help` has the full text). `.gitignore` is respected. In a git
 repository `lwk find` lists hidden files and folders too (never `.git/`), as
 the app's quick-open does; the other commands, and `lwk find` outside a
 repository, skip them. Exit code: 0 found, 1 nothing found, 2 error.
+
+### A picture for an agent: `lwk image`
+
+A screenshot costs an agent about `width * height / 750` tokens, so a
+2880 x 1800 one is some 6900 of them, and most of its pixels are wasted on
+it. `lwk image PATH` scales a PNG or JPEG down so its longest side is at most
+1024 px (`--max-edge N`, up to 4096; a smaller picture is never enlarged) and
+encodes it again as JPEG (quality 80) or PNG, whichever is smaller, PNG
+alone when it has transparency. It writes the copy to `--out FILE`, or to a
+new file in the temp folder, and prints that path and a line with the sizes:
+
+```text
+$ lwk image shots/popover.png
+/var/folders/.../lwk-image-popover-4242.jpeg
+original 2880x1800, 412345 bytes -> 1024x640, 85000 bytes (jpeg)
+```
+
+The original is never written, and `--out` naming it, by any path or link,
+is refused. It takes a file of 25 MB at most and 8192 x 8192 pixels at most,
+and only PNG and JPEG. Its MCP tool is `read_image`: it answers an image
+block and that line. It runs in-process only (the Lanework app has no such
+tool), and the path must be inside the working folder.
 
 ### Ranking by git state: `find --git`
 
@@ -191,7 +214,8 @@ through one process, next to the CLI's.
 
 `lwk mcp` serves the kit over stdio. The server name is `lanework-kit`; its
 tools are `find_files`, `search_text`, `search_structural`, `list_files`,
-`search_chats`, `list_chats` and `read_chat`, and `archive_chats` and
+`search_chats`, `list_chats`, `read_chat` and `read_image` (a screenshot
+shrunk to look at, in place of reading the file), and `archive_chats` and
 `restore_chats` while the Lanework app has Chat management on (only then
 does `tools/list` name them). Each runs in the folder the agent was
 started in. `search_sessions` is now `search_chats`.

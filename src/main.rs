@@ -6,6 +6,7 @@
 //! lwk grep QUERY [PATH]          search_text
 //! lwk sg PATTERN [PATH]          search_structural
 //! lwk ls [FOLDER]                list_files
+//! lwk image PATH                 read_image: a picture shrunk (image_cmd.rs)
 //! lwk chats grep|ls|show|archive|restore
 //!                                the chat tools        (chats.rs, manage.rs)
 //! lwk rewrite                    Claude Code's PreToolUse hook (rewrite.rs)
@@ -31,6 +32,7 @@
 mod chats;
 mod engine;
 mod hook;
+mod image_cmd;
 mod jsonjs;
 mod kit;
 mod manage;
@@ -59,6 +61,9 @@ Usage:
   lwk grep QUERY [PATH]         Search file contents (a literal unless -E)
   lwk sg PATTERN [PATH]         Search code by syntax (ast-grep pattern)
   lwk ls [FOLDER]               List the files rg would search
+  lwk image PATH                Shrink a screenshot for an agent to look at
+                                (longest side 1024 px; the original is
+                                never changed)
   lwk chats grep PHRASE [FOLDER]
                                 Search what was said in past Claude Code,
                                 Codex and OpenCode chats
@@ -87,6 +92,10 @@ Options:
   -s, --case-sensitive  grep: match case
   -g, --glob GLOB       grep, sg: only files matching GLOB; a leading ! excludes
   --lang LANG           sg: the pattern's language
+  --max-edge N          image: longest side of the copy in px (default 1024,
+                        at most 4096; a smaller picture is never enlarged)
+  --out FILE            image: write the copy to FILE (default: a new file in
+                        the temp folder); its path and sizes are printed
 
 PATH is a folder or, for grep and sg, one file, whose matches are printed
 under the path as typed. sg runs a declaration pattern that lacks its body
@@ -152,6 +161,7 @@ fn main() {
         }
         Some(command @ ("find" | "grep" | "sg" | "ls")) => kit::run(command, &rest),
         Some("chats") => chats::run(&rest),
+        Some("image") => image_cmd::run(&rest),
         Some("rewrite") => rewrite::run_hook(),
         Some("mcp") => mcp::run(),
         Some("serve") => serve::run(&rest),
