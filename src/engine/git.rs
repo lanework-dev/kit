@@ -20,6 +20,10 @@
 //!   since the merge base with it are walked. `diff.renames` is off for
 //!   the call, as libgit2's tree diff detects no renames.
 //! - git runs with optional locks off: it never rewrites the index for us.
+//! - git runs no program the repository's own config names: no fsmonitor,
+//!   hook, signature check or lazy fetch, and no clean filter set in the
+//!   repository's config (the user's own, such as Git LFS's, still run). It
+//!   does not look inside submodules for changes.
 //! - The status is kept [`STATUS_TTL`] at most, and only while the git
 //!   folder's `index` and `HEAD` keep their stat (mtime ns, size, inode):
 //!   in memory, and in `<cache folder>/<hash of the work tree>.status`
@@ -410,7 +414,7 @@ fn repo_signals(place: &Place, env: &Env) -> Option<(Arc<StatusList>, Arc<Vec<Co
     let asked = (Instant::now(), nanos_now());
     let child = match &status {
         Some(_) => None,
-        None => Some(spawn(env.program, workdir, STATUS_ARGS).ok()?),
+        None => Some(spawn_status(env.program, place)?),
     };
     let log = match log {
         Some((log, from)) => Some((log, from)),
@@ -453,12 +457,88 @@ fn repo_signals(place: &Place, env: &Env) -> Option<(Arc<StatusList>, Arc<Vec<Co
 
 // ── Asking git ──────────────────────────────────────────────────────────────
 
-const STATUS_ARGS: &[&str] = &["status", "--porcelain=v2", "-z", "--untracked-files=all"];
+const STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--untracked-files=all",
+    "--ignore-submodules=dirty",
+];
+
+/// Settings that would have git start a program, turned off for each call.
+const QUIET: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+];
+
+/// `git status`, without the filters the repository's own config sets.
+/// None when git cannot run, or cannot say which filters those are.
+fn spawn_status(program: &OsStr, place: &Place) -> Option<Child> {
+    let mut git = command(program, &place.workdir, STATUS_ARGS);
+    let filters = own_filters(program, place)?;
+    if !filters.is_empty() {
+        // NOTE: Through the environment, not `-c`, which cuts a key at its
+        // first `=`: a filter may have one in its name.
+        let given = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0_usize);
+        for (at, (key, value)) in filters.iter().enumerate() {
+            git.env(format!("GIT_CONFIG_KEY_{}", given + at), key)
+                .env(format!("GIT_CONFIG_VALUE_{}", given + at), value);
+        }
+        git.env("GIT_CONFIG_COUNT", (given + filters.len()).to_string());
+    }
+    git.spawn().ok()
+}
+
+/// The settings that turn off each filter the repository's own config sets;
+/// empty for nearly every repository, found without running git.
+fn own_filters(program: &OsStr, place: &Place) -> Option<Vec<(String, &'static str)>> {
+    let may_set = |file: PathBuf| match std::fs::read(file) {
+        Ok(text) => {
+            let text = text.to_ascii_lowercase();
+            let has = |word: &[u8]| text.windows(word.len()).any(|part| part == word);
+            has(b"filter") || has(b"include")
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if !may_set(place.common.join("config")) && !may_set(place.gitdir.join("config.worktree")) {
+        return Some(Vec::new());
+    }
+    let args = ["config", "--list", "--show-scope", "--name-only", "-z"];
+    let out = spawn(program, &place.workdir, &args).and_then(Child::wait_with_output).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // `<scope>\0<key>\0`, again and again.
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut fields = text.split('\0');
+    let mut off = Vec::new();
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        if !matches!(scope, "local" | "worktree") || !key.starts_with("filter.") {
+            continue;
+        }
+        let Some((filter, "clean" | "process" | "required")) = key.rsplit_once('.') else {
+            continue;
+        };
+        off.push((format!("{filter}.clean"), ""));
+        off.push((format!("{filter}.process"), ""));
+        off.push((format!("{filter}.required"), "false"));
+    }
+    Some(off)
+}
 
 fn spawn(program: &OsStr, workdir: &Path, args: &[&str]) -> std::io::Result<Child> {
-    Command::new(program)
-        .arg("-C")
+    command(program, workdir, args).spawn()
+}
+
+fn command(program: &OsStr, workdir: &Path, args: &[&str]) -> Command {
+    let mut git = Command::new(program);
+    git.arg("-C")
         .arg(workdir)
+        .args(QUIET)
         .args(args)
         // The repository is the one `discover` found, whatever git hook
         // or wrapper lwk was started from.
@@ -466,10 +546,11 @@ fn spawn(program: &OsStr, workdir: &Path, args: &[&str]) -> std::io::Result<Chil
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    git
 }
 
 /// A finished child's output as a line of text, when it succeeded.
@@ -869,6 +950,36 @@ pub(crate) mod tests {
 
     fn forget(workdir: &Path) {
         memory().lock().unwrap().remove(workdir);
+    }
+
+    /// Every program the repository's config can name for a status, set to
+    /// one that leaves a file behind.
+    #[cfg(unix)]
+    #[test]
+    fn starts_no_program_the_repository_names() {
+        let temp = Temp::repo("programs", &["a.rs", "b.rs"]);
+        let marks = Temp::new("programs-marks");
+        let touch = |name: &str| format!("touch '{}'; cat", marks.0.join(name).display());
+        temp.write(".gitattributes", "a.rs filter=x=y\nb.rs filter=inc\n");
+        temp.git(&["add", ".gitattributes"]);
+        temp.git(&["commit", "-q", "-m", "attributes"]);
+        temp.write(".git/more", &format!("[filter \"inc\"]\n\tclean = \"{}\"\n", touch("included")));
+        temp.write(
+            ".git/config",
+            &format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = \"{}\"\n\
+                 [FILTER \"x=y\"]\n\tclean = \"{}\"\n\trequired = true\n[include]\n\tpath = more\n",
+                touch("fsmonitor"),
+                touch("filter"),
+            ),
+        );
+        // The size git has for each, so that it must read the file.
+        temp.write("a.rs", "two\n");
+        temp.write("b.rs", "two\n");
+
+        let signals = fresh(&temp.0);
+        assert!(signals.status("a.rs").is_modified() && signals.status("b.rs").is_modified());
+        assert_eq!(fs::read_dir(&marks.0).unwrap().count(), 0);
     }
 
     #[test]

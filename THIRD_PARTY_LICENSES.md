@@ -43,7 +43,7 @@ A crate under several licenses (`A AND B`) has one row for each.
 | [bytemuck](https://github.com/Lokathor/bytemuck) | 1.25.2 | MIT |
 | [ruzstd](https://github.com/KillingSpark/zstd-rs) | 0.9.1 | MIT |
 | [neo_frizbee](https://github.com/saghen/frizbee) | 0.13.3 | MIT |
-| [lanework-kit](https://github.com/lanework-dev/kit) | 0.5.0 | MIT |
+| [lanework-kit](https://github.com/lanework-dev/kit) | 0.5.1 | MIT |
 | [ast-grep-core](https://github.com/ast-grep/ast-grep) | 0.51.3 | MIT |
 | [ast-grep-language](https://github.com/ast-grep/ast-grep) | 0.51.3 | MIT |
 | [tree-sitter-html](https://github.com/tree-sitter/tree-sitter-html) | 0.23.2 | MIT |
@@ -1046,7 +1046,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- lanework-kit 0.5.0
+- lanework-kit 0.5.1
 
 ```text
 MIT License

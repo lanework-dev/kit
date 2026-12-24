@@ -8,6 +8,14 @@ The kit contract (`contract/kit.json`) has its own semantic version, given in ea
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-24
+
+Kit contract: **2.1.0**, unchanged (no tool, input or answer changed).
+
+### Changed
+
+- `find_files` with git signals runs `git` with fsmonitor, hooks, signature checks and lazy fetching off, without the filters a repository sets in its own config, and does not look inside submodules for changes. Filters in your own git config, such as Git LFS's, still run.
+
 ## [0.5.0] - 2026-12-09
 
 Kit contract: **2.1.0** (a new tool, `read_image`; nothing existing changed).
@@ -115,7 +123,9 @@ First release. Kit contract: **1.0.0**.
 - `lwk hook on|off|status`: an opt-in Claude Code hook that rewrites plain `grep -r` to `lwk grep` (off by default).
 - Releases for macOS (signed with a Developer ID, notarized) and Linux (static musl), a shell installer and a Homebrew tap.
 
-[Unreleased]: https://github.com/lanework-dev/kit/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/lanework-dev/kit/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/lanework-dev/kit/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/lanework-dev/kit/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/lanework-dev/kit/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lanework-dev/kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lanework-dev/kit/compare/v0.2.0...v0.3.0
